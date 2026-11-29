@@ -3,6 +3,6 @@
       "target": {
         "namespace": "android_app",
         "package_name": "com.sudipindustry.app",
-        "sha256_cert_fingerprints": ["86:39:E1:2D:23:80:7D:7B:7C:1B:08:D9:0D:E3:1C:82:DB:F3:C9:06:3F:C3:C8:F7:D4:D2:45:98:13:DE:02:9E"]
+        "sha256_cert_fingerprints": ["21:79:A0:00:66:ED:FA:B5:D6:F7:43:70:7F:EF:84:4E:6D:C6:2A:10:94:A7:FA:BC:5E:AB:74:2D:C6:D3:ED:DD"]
       }
     }]
