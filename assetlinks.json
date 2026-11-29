@@ -1,8 +1,15 @@
-[{
-      "relation": ["delegate_permission/common.handle_all_urls"],
-      "target": {
-        "namespace": "android_app",
-        "package_name": "com.sudipindustry.app",
-        "sha256_cert_fingerprints": ["21:79:A0:00:66:ED:FA:B5:D6:F7:43:70:7F:EF:84:4E:6D:C6:2A:10:94:A7:FA:BC:5E:AB:74:2D:C6:D3:ED:DD"]
-      }
-    }]
+
+[
+  {
+    "relation": [
+      "delegate_permission/common.handle_all_urls"
+    ],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.sudipindustry.app",
+      "sha256_cert_fingerprints": [
+        "7D:CC:29:A4:38:11:85:71:BB:CA:20:9F:A1:79:73:50:19:E7:37:E8:F8:13:63:FE:C3:AF:2E:01:4E:F1:63:7B"
+      ]
+    }
+  }
+]
