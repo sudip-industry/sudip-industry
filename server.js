@@ -163,6 +163,8 @@ function memberPublicData(x) {
   };
 }
 
+const staffCollection = role => role === "Manager" ? "managers" : role === CARE_ROLE ? "careExecutives" : "employeesByEmail";
+
 // Admin creates a member. Sensitive values never enter the public member document.
 app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
   try {
@@ -176,7 +178,7 @@ app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
     const mobile = cleanText(b.mobile, 10);
     const address = cleanText(b.address, 500);
     const photo = b.photo || "";
-    if (fullName.length < 2 || !["Manager", "Employee"].includes(role) || !/^\d{4}-\d{2}-\d{2}$/.test(dob) ||
+    if (fullName.length < 2 || !["Manager", "Employee", CARE_ROLE].includes(role) || !/^\d{4}-\d{2}-\d{2}$/.test(dob) ||
         !/^\d{12}$/.test(aadhaar) || (pan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan)) ||
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !validPhone(mobile) || address.length < 5 || address.length > 500 || !validMemberPhoto(photo)) {
       return res.status(400).json({ error: "Check all fields. Aadhaar must be 12 digits, PAN (if entered) must be valid, mobile must be a 10-digit Indian number and photo must be a compressed JPEG." });
@@ -242,13 +244,15 @@ app.post("/api/members/:id/approve", requireUser, requireAdmin, async (req, res)
       const lastAssigned = counterSnap.exists ? Number(counterSnap.data().lastAssigned || 100000) : 100000;
       const expectedSiin = String(lastAssigned + 1).padStart(6, "0");
       if (siin !== expectedSiin) throw new Error("SIIN_NOT_NEXT:" + expectedSiin);
-      const staffRef = m.role === "Manager" ? db.collection("managers").doc(m.email) : db.collection("employeesByEmail").doc(m.email);
+      const staffRef = db.collection(staffCollection(m.role)).doc(m.email);
       const staffSnap = await tx.get(staffRef);
       const old = staffSnap.exists ? staffSnap.data() : {};
       tx.create(registryRef, { memberId: id, email: m.email, role: m.role, assignedAt: admin.firestore.FieldValue.serverTimestamp(), assignedBy: req.user.uid });
       tx.set(counterRef, { lastAssigned: Number(siin), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
       tx.update(memberRef, { status: "Approved", siin, rejectionReason: "", approvedAt: admin.firestore.FieldValue.serverTimestamp(), approvedBy: req.user.uid });
-      if (m.role === "Manager") {
+      if (m.role === CARE_ROLE) {
+        tx.set(staffRef, { ...old, email: m.email, name: m.fullName, phone: m.mobile, active: true, trusted: false, linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
+      } else if (m.role === "Manager") {
         tx.set(staffRef, { ...old, email: m.email, name: m.fullName, active: true, linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
       } else {
         tx.set(staffRef, { ...old, email: m.email, name: m.fullName, phone: m.mobile, status: "Active", linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
@@ -290,10 +294,11 @@ for (const [action, from, to] of [["deactivate", "Approved", "Deactivated"], ["r
         const m = memberSnap.data();
         if (m.status !== from) throw new Error("WRONG_STATUS");
         const isManagerRole = m.role === "Manager";
-        const staffRef = db.collection(isManagerRole ? "managers" : "employeesByEmail").doc(m.email);
-        const profiles = isManagerRole ? null : await tx.get(db.collection("employees").where("email", "==", m.email));
+        const staffRef = db.collection(staffCollection(m.role)).doc(m.email);
+        const usesActive = isManagerRole || m.role === CARE_ROLE;
+        const profiles = usesActive ? null : await tx.get(db.collection("employees").where("email", "==", m.email));
         const stamp = new Date().toISOString();
-        const change = isManagerRole ? { active } : { status: active ? "Active" : "Inactive" };
+        const change = usesActive ? { active } : { status: active ? "Active" : "Inactive" };
         tx.update(memberRef, { status: to, [action + "dAt"]: admin.firestore.FieldValue.serverTimestamp(), [action + "dBy"]: req.user.uid });
         tx.set(staffRef, { ...change, email: m.email, updatedAt: stamp }, { merge: true });
         if (profiles) profiles.docs.forEach(d => tx.update(d.ref, { ...change, updatedAt: stamp }));
@@ -344,6 +349,209 @@ app.get("/api/members/:id/card", requireUser, requireAdmin, async (req, res) => 
 });
 
 // ===============================
+// CUSTOMER CARE EXECUTIVE: CALL TASKS
+// Server-only collections: careExecutives, careTasks, careOrderLocks, callRecordings.
+// ===============================
+const CARE_ROLE = "Customer Care Executive";
+const CARE_OUTCOMES = ["Customer Confirmed", "Customer Rejected", "Call Not Received", "Other"];
+const REC_MAX = 6 * 1024 * 1024, REC_CHUNK = 900 * 1024, REC_DAYS = 90;
+const careFail = (status, message) => Object.assign(new Error(message), { status });
+const careRoute = fn => async (req, res) => {
+  try { await fn(req, res); }
+  catch (e) {
+    if (!e.status) console.error("Customer care error:", e.message);
+    res.status(e.status || 500).json({ error: e.status ? e.message : "Customer care request failed. Please try again." });
+  }
+};
+async function careExecutive(req) {
+  const email = String(req.user.email || "").toLowerCase();
+  if (!email || !req.user.email_verified) return null;
+  const ref = db.collection("careExecutives").doc(email), snap = await ref.get();
+  if (!snap.exists || snap.data().active !== true) return null;
+  const x = snap.data();
+  if (x.linkedUid && x.linkedUid !== req.user.uid) return null;
+  if (!x.linkedUid) await ref.update({ linkedUid: req.user.uid });
+  return { email, name: x.name || "", trusted: x.trusted === true };
+}
+const requireCare = fn => careRoute(async (req, res) => {
+  const me = await careExecutive(req);
+  if (!me) throw careFail(403, "This page is only for an active Customer Care Executive. Sign in with Google using your member email.");
+  await fn(req, res, me);
+});
+async function ownTask(tx, ref, me) {
+  const snap = await tx.get(ref);
+  if (!snap.exists || snap.data().execEmail !== me.email) throw careFail(404, "Task not found.");
+  if (!["Open", "Returned"].includes(snap.data().status)) throw careFail(409, "This task was already submitted.");
+  return snap.data();
+}
+// Reads first, then returns a function that performs the order writes (same stock rules as Admin "Save status").
+async function prepareOrderChange(tx, task, outcome, byUid) {
+  if (!task.orderId || !["Customer Confirmed", "Customer Rejected"].includes(outcome)) return () => {};
+  const ref = db.collection("orders").doc(task.orderId), snap = await tx.get(ref);
+  if (!snap.exists) throw careFail(409, "The order no longer exists.");
+  const o = snap.data(), at = new Date().toISOString();
+  if (o.status !== "New") throw careFail(409, "This order is already " + o.status + ".");
+  const history = status => [...(Array.isArray(o.statusHistory) ? o.statusHistory : []), { status, at }].slice(-30);
+  if (outcome === "Customer Rejected") {
+    const u = { status: "Cancelled", remarks: "Cancelled after confirmation call.", statusHistory: history("Cancelled") };
+    if (o.paymentStatus === "Verified") Object.assign(u, { refundAmountDue: Number(o.total) || 0, refundStatus: "Pending" });
+    return () => tx.update(ref, u);
+  }
+  if (["Online QR", "Cashfree"].includes(o.payment) && o.paymentStatus !== "Verified") throw careFail(409, "Payment is not verified, so this order cannot be confirmed.");
+  const wanted = new Map();
+  if (!o.stockAdjusted) for (const i of o.items || []) wanted.set(String(i.id), (wanted.get(String(i.id)) || 0) + Number(i.qty || 0));
+  const products = [];
+  for (const [id, qty] of wanted) {
+    const p = await tx.get(db.collection("products").doc(id));
+    if (p.exists && !p.data().sample) products.push({ ref: p.ref, stock: Math.max(0, (Number(p.data().stock) || 0) - qty) });
+  }
+  return () => {
+    products.forEach(p => tx.update(p.ref, { stock: p.stock }));
+    tx.update(ref, { status: "Confirmed", remarks: "", stockAdjusted: true, cancellationCharge: task.cancellationCharge, returnCharge: task.returnCharge, chargesSetAt: at, chargesSetBy: byUid, statusHistory: history("Confirmed") });
+  };
+}
+
+app.get("/api/care/me", requireUser, careRoute(async (req, res) => {
+  const me = await careExecutive(req);
+  res.json({ isCare: !!me });
+}));
+
+app.get("/api/care/admin", requireUser, requireAdmin, careRoute(async (_req, res) => {
+  // Remove call recordings older than the retention period.
+  const old = await db.collection("callRecordings").where("uploadedAtMs", "<", Date.now() - REC_DAYS * 86400000).limit(20).get();
+  for (const d of old.docs) {
+    const chunks = await d.ref.collection("chunks").get();
+    for (const c of chunks.docs) await c.ref.delete();
+    await d.ref.delete();
+    const taskRef = db.collection("careTasks").doc(d.data().taskId), t = await taskRef.get();
+    if (t.exists && t.data().recordingId === d.id) await taskRef.update({ hasRecording: false, recordingExpired: true });
+  }
+  const [execs, tasks] = await Promise.all([
+    db.collection("careExecutives").get(),
+    db.collection("careTasks").orderBy("createdAtMs", "desc").limit(300).get()
+  ]);
+  res.json({
+    executives: execs.docs.map(d => ({ email: d.id, name: d.data().name || "", active: d.data().active === true, trusted: d.data().trusted === true })),
+    tasks: tasks.docs.map(d => ({ id: d.id, ...d.data() }))
+  });
+}));
+
+app.post("/api/care/trust", requireUser, requireAdmin, careRoute(async (req, res) => {
+  const ref = db.collection("careExecutives").doc(cleanText(req.body?.email, 254).toLowerCase() || "-");
+  if (!(await ref.get()).exists) throw careFail(404, "Executive not found.");
+  await ref.update({ trusted: req.body.trusted === true, trustedChangedAt: new Date().toISOString() });
+  res.json({ ok: true });
+}));
+
+app.post("/api/care/assign", requireUser, requireAdmin, careRoute(async (req, res) => {
+  const b = req.body || {}, email = cleanText(b.email, 254).toLowerCase();
+  const exec = await db.collection("careExecutives").doc(email || "-").get();
+  if (!exec.exists || exec.data().active !== true) throw careFail(400, "Choose an active executive.");
+  const base = { execEmail: email, execName: exec.data().name || "", status: "Open", outcome: "", remarks: "", adminNote: "", hasRecording: false, createdBy: req.user.uid };
+  if (Array.isArray(b.orderIds)) {
+    const cc = Number(b.cancellationCharge), rc = Number(b.returnCharge);
+    if (b.orderIds.length < 1 || b.orderIds.length > 50) throw careFail(400, "Choose 1 to 50 orders.");
+    if ([b.cancellationCharge, b.returnCharge].some(v => v === "" || v === null || v === undefined) || !(cc >= 0 && cc <= 100000 && rc >= 0 && rc <= 100000)) throw careFail(400, "Enter Cancellation and Return Charges (0 if none).");
+    let assigned = 0;
+    for (const raw of b.orderIds) {
+      const orderId = cleanText(raw, 60);
+      if (!/^[A-Za-z0-9_-]+$/.test(orderId)) continue;
+      const done = await db.runTransaction(async tx => {
+        const lockRef = db.collection("careOrderLocks").doc(orderId);
+        const [order, lock] = await Promise.all([tx.get(db.collection("orders").doc(orderId)), tx.get(lockRef)]);
+        if (!order.exists || order.data().status !== "New") return false;
+        if (lock.exists) {
+          const prev = await tx.get(db.collection("careTasks").doc(lock.data().taskId));
+          if (prev.exists && prev.data().status !== "Completed") return false;
+        }
+        const o = order.data(), id = crypto.randomUUID();
+        tx.set(db.collection("careTasks").doc(id), { ...base, type: "order", orderId, purpose: "Order confirmation", customerName: cleanText(o.name, 80), customerPhone: cleanText(o.phone, 10),
+          customerAddress: cleanText(o.address, 300) + ", PIN " + cleanText(o.pin, 6), items: (o.items || []).map(i => cleanText(i.name || i.id, 120) + (i.size ? " (" + cleanText(i.size, 30) + ")" : "") + " × " + Number(i.qty)).join(", ").slice(0, 1000),
+          total: Number(o.total) || 0, payment: cleanText(o.payment, 40), cancellationCharge: cc, returnCharge: rc, createdAtMs: Date.now() });
+        tx.set(lockRef, { taskId: id });
+        return true;
+      });
+      if (done) assigned++;
+    }
+    return res.json({ ok: true, assigned });
+  }
+  const purpose = cleanText(b.purpose, 500), customerName = cleanText(b.customerName, 80), customerPhone = cleanText(b.customerPhone, 10);
+  if (purpose.length < 3 || !validPhone(customerPhone)) throw careFail(400, "Enter the call purpose and a 10-digit mobile number.");
+  await db.collection("careTasks").doc(crypto.randomUUID()).set({ ...base, type: "custom", orderId: "", purpose, customerName, customerPhone, createdAtMs: Date.now() });
+  res.json({ ok: true, assigned: 1 });
+}));
+
+// Executive sees customer details only while the task is waiting for their call.
+app.get("/api/care/tasks", requireUser, requireCare(async (_req, res, me) => {
+  const snap = await db.collection("careTasks").where("execEmail", "==", me.email).get();
+  const tasks = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 200).map(t =>
+    ["Open", "Returned"].includes(t.status) ? t : { id: t.id, purpose: t.purpose, orderId: t.orderId, status: t.status, outcome: t.outcome });
+  res.json({ trusted: me.trusted, tasks });
+}));
+
+app.post("/api/care/tasks/:id/recording", requireUser, express.raw({ type: "application/octet-stream", limit: REC_MAX }), requireCare(async (req, res, me) => {
+  const id = cleanText(req.params.id, 80), data = req.body;
+  const type = cleanText(req.query.type, 60).toLowerCase();
+  if (!/^(audio\/[a-z0-9.+-]+|video\/(mp4|3gpp))$/.test(type)) throw careFail(400, "Choose an audio recording file.");
+  if (!Buffer.isBuffer(data) || data.length < 100 || data.length > REC_MAX) throw careFail(400, "The recording must be smaller than 6 MB.");
+  const taskRef = db.collection("careTasks").doc(id);
+  await db.runTransaction(async tx => { await ownTask(tx, taskRef, me); });
+  const recId = id + "_" + Date.now(), rec = db.collection("callRecordings").doc(recId), chunks = Math.ceil(data.length / REC_CHUNK);
+  await rec.set({ taskId: id, type, size: data.length, chunks, uploadedBy: me.email, uploadedAtMs: Date.now() });
+  for (let i = 0; i < chunks; i++) await rec.collection("chunks").doc(String(i)).set({ data: data.subarray(i * REC_CHUNK, (i + 1) * REC_CHUNK) });
+  await db.runTransaction(async tx => { await ownTask(tx, taskRef, me); tx.update(taskRef, { hasRecording: true, recordingId: recId, recordingExpired: false }); });
+  res.json({ ok: true });
+}));
+
+app.post("/api/care/tasks/:id/result", requireUser, requireCare(async (req, res, me) => {
+  const outcome = cleanText(req.body?.outcome, 40), remarks = cleanText(req.body?.remarks, 500);
+  if (!CARE_OUTCOMES.includes(outcome)) throw careFail(400, "Choose the call result.");
+  if (outcome === "Other" && remarks.length < 3) throw careFail(400, "Remarks are required for Other.");
+  const ref = db.collection("careTasks").doc(cleanText(req.params.id, 80));
+  const status = await db.runTransaction(async tx => {
+    const task = await ownTask(tx, ref, me);
+    if (outcome !== "Call Not Received" && !task.hasRecording) throw careFail(400, "Upload the call recording first.");
+    // Only a trusted executive's Confirmed result is applied without Admin verification.
+    const direct = me.trusted && outcome === "Customer Confirmed";
+    const apply = direct ? await prepareOrderChange(tx, task, outcome, req.user.uid) : () => {};
+    apply();
+    const next = direct ? "Completed" : "Submitted";
+    tx.update(ref, { status: next, outcome, remarks, direct, submittedAt: new Date().toISOString() });
+    return next;
+  });
+  res.json({ ok: true, status });
+}));
+
+app.post("/api/care/tasks/:id/review", requireUser, requireAdmin, careRoute(async (req, res) => {
+  const decision = cleanText(req.body?.decision, 10), note = cleanText(req.body?.note, 300);
+  if (!["approve", "return", "close"].includes(decision)) throw careFail(400, "Invalid decision.");
+  const ref = db.collection("careTasks").doc(cleanText(req.params.id, 80));
+  await db.runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw careFail(404, "Task not found.");
+    const task = snap.data();
+    if (decision !== "close" && task.status !== "Submitted") throw careFail(409, "This task is not waiting for verification.");
+    if (task.status === "Completed") throw careFail(409, "This task is already completed.");
+    const apply = decision === "approve" ? await prepareOrderChange(tx, task, task.outcome, req.user.uid) : () => {};
+    apply();
+    tx.update(ref, { status: decision === "return" ? "Returned" : "Completed", adminNote: note, reviewedAt: new Date().toISOString(), reviewedBy: req.user.uid, closedWithoutChange: decision === "close" });
+  });
+  res.json({ ok: true });
+}));
+
+app.get("/api/care/tasks/:id/recording", requireUser, requireAdmin, careRoute(async (req, res) => {
+  const task = await db.collection("careTasks").doc(cleanText(req.params.id, 80)).get();
+  if (!task.exists || !task.data().hasRecording) throw careFail(404, "Recording not found.");
+  const rec = db.collection("callRecordings").doc(task.data().recordingId), meta = await rec.get();
+  if (!meta.exists) throw careFail(404, "Recording not found.");
+  const parts = [];
+  for (let i = 0; i < meta.data().chunks; i++) parts.push(Buffer.from((await rec.collection("chunks").doc(String(i)).get()).data().data));
+  res.setHeader("Content-Type", meta.data().type);
+  res.setHeader("Cache-Control", "no-store");
+  res.send(Buffer.concat(parts));
+}));
+
+// ===============================
 // VERIFY PAID ORDER
 // ===============================
 async function confirmPaidOrder(orderId) {
@@ -372,6 +580,11 @@ app.get("/", (_req, res) => {
   res.sendFile(INDEX_FILE);
 });
 app.get("/index.html", (_req, res) => res.sendFile(INDEX_FILE));
+// Staff Working Panel: same page, shown in panel mode by the browser.
+app.get("/panel", (req, res) => {
+  if (req.path.endsWith("/")) return res.redirect(301, "/panel");
+  res.sendFile(INDEX_FILE);
+});
 
 // Android app (PWA / Play Store) files. Only these exact files are public.
 for (const name of ["manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png"]) {
