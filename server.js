@@ -1,4 +1,3 @@
-
 const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -110,318 +109,155 @@ async function requireAdmin(req, res, next) {
 
 // ===============================
 // MEESHO PRODUCT IMPORT PREVIEW
+// Best-effort public metadata only. No login, scraping bypass or protection evasion.
 // ===============================
 function decodeHtml(value) {
   return String(value || "")
-    .replace(/&amp;/gi, "&")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0))
+    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0))
     .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16) || 0));
 }
-
-function cleanProductText(value, max = 1200) {
-  if (typeof value !== "string") return "";
-  return decodeHtml(value.replace(/<[^>]*>/g, " "))
-    .replace(/\\u0026/g, "&")
-    .replace(/\\u003c/gi, "<")
-    .replace(/\\u003e/gi, ">")
-    .replace(/\\n/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, max);
-}
-
 function metaValue(html, keys) {
   for (const key of keys) {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const tags = html.match(/<meta\b[^>]*>/gi) || [];
-
-    for (const tag of tags) {
-      const keyMatch = tag.match(/(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
-      const contentMatch = tag.match(/content\s*=\s*["']([^"']*)["']/i);
-
-      if (
-        keyMatch &&
-        contentMatch &&
-        keyMatch[1].toLowerCase() === key.toLowerCase()
-      ) {
-        return cleanProductText(contentMatch[1], 3000);
-      }
-    }
-  }
-  return "";
-}
-
-function extractJsonLdProduct(html) {
-  const scripts = html.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi) || [];
-
-  for (const script of scripts) {
-    try {
-      const raw = script
-        .replace(/^<script[^>]*>/i, "")
-        .replace(/<\/script>$/i, "")
-        .trim();
-
-      const parsed = JSON.parse(raw);
-      const entries = Array.isArray(parsed) ? parsed : [parsed];
-
-      for (const entry of entries) {
-        if (entry && entry["@type"] === "Product") return entry;
-
-        if (Array.isArray(entry?.["@graph"])) {
-          const found = entry["@graph"].find(item =>
-            item && (item["@type"] === "Product" ||
-              (Array.isArray(item["@type"]) && item["@type"].includes("Product")))
-          );
-          if (found) return found;
-        }
-      }
-    } catch (_) {}
-  }
-
-  return {};
-}
-
-function extractEmbeddedProduct(html, keys) {
-  for (const key of keys) {
-    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const patterns = [
-      new RegExp('"' + escaped + '"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,2000})"', "i"),
-      new RegExp('"' + escaped + '"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)', "i")
+      new RegExp(`<meta\\b[^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*content\\s*=\\s*["']([^"']*)["'][^>]*>`, "i"),
+      new RegExp(`<meta\\b[^>]*content\\s*=\\s*["']([^"']*)["'][^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*>`, "i")
     ];
-
-    for (const re of patterns) {
-      const match = html.match(re);
-      if (match) {
-        let value = match[1];
-        try {
-          value = JSON.parse('"' + value + '"');
-        } catch (_) {}
-        return cleanProductText(String(value), 2000);
-      }
-    }
+    for (const re of patterns) { const m = html.match(re); if (m) return decodeHtml(m[1]); }
   }
-
   return "";
 }
-
-function meeshoPriceFromHtml(html, product = {}) {
-  const offer = Array.isArray(product.offers) ? product.offers[0] : product.offers;
-
+function meeshoPriceFromHtml(html) {
   const candidates = [
-    offer?.price,
-    offer?.lowPrice,
-    product.price,
-    metaValue(html, ["product:price:amount", "og:price:amount"]),
-    extractEmbeddedProduct(html, ["selling_price", "sellingPrice", "product_price", "productPrice", "final_price", "finalPrice", "price"])
+    metaValue(html, ["product:price:amount", "og:price:amount", "twitter:label1"]),
+    (html.match(/"price"\\s*:\\s*"?([0-9]+(?:\\.[0-9]{1,2})?)"?/i) || [])[1],
+    (html.match(/₹\\s*([0-9,]+(?:\\.[0-9]{1,2})?)/) || [])[1]
   ];
-
   for (const value of candidates) {
-    const n = Number(String(value || "").replace(/,/g, "").replace(/[^\d.]/g, ""));
+    const n = Number(String(value || "").replace(/,/g, "").replace(/[^\\d.]/g, ""));
     if (Number.isFinite(n) && n > 0 && n <= 10000000) return n;
   }
-
-  const rupeeMatch = html.match(/₹\s*([0-9,]+(?:\.[0-9]{1,2})?)/);
-  if (rupeeMatch) {
-    const n = Number(rupeeMatch[1].replace(/,/g, ""));
-    if (Number.isFinite(n) && n > 0 && n <= 10000000) return n;
-  }
-
   return null;
 }
-
-function extractMeeshoProduct(html) {
-  const jsonProduct = extractJsonLdProduct(html);
-
-  const title =
-    metaValue(html, ["og:title", "twitter:title"]) ||
-    cleanProductText(jsonProduct.name, 300) ||
-    extractEmbeddedProduct(html, ["productName", "product_name", "name", "title"]) ||
-    cleanProductText((html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || "", 300) ||
-    cleanProductText((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "", 300);
-
-  const name = cleanProductText(
-    title.replace(/\s*[|–-]\s*Meesho.*$/i, ""),
-    160
-  );
-
-  const description =
-    metaValue(html, ["og:description", "description", "twitter:description"]) ||
-    cleanProductText(jsonProduct.description, 1200) ||
-    extractEmbeddedProduct(html, ["productDescription", "product_description", "description"]);
-
-  const price = meeshoPriceFromHtml(html, jsonProduct);
-
-  let image =
-    metaValue(html, ["og:image", "twitter:image"]) ||
-    (Array.isArray(jsonProduct.image) ? jsonProduct.image[0] : jsonProduct.image) ||
-    extractEmbeddedProduct(html, ["image", "imageUrl", "image_url"]);
-
-  image = String(image || "").trim();
-
-  if (image.startsWith("//")) image = "https:" + image;
-  if (image && !/^https:\/\//i.test(image)) image = "";
-
-  const extracted = !!(name || description || price || image);
-
-  return {
-    extracted,
-    name,
-    description: cleanProductText(description, 1200),
-    price,
-    image
-  };
-}
-
-async function fetchMeeshoPage(startUrl) {
-  let current = new URL(startUrl);
-
-  const headers = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
-    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
-    "Cache-Control": "no-cache",
-    "Pragma": "no-cache",
-    "Referer": "https://www.meesho.com/"
-  };
-
-  for (let hop = 0; hop <= 8; hop++) {
-    if (
-      current.protocol !== "https:" ||
-      !/(^|\.)meesho\.com$/i.test(current.hostname) ||
-      current.username ||
-      current.password
-    ) {
-      throw new Error("Unsafe Meesho redirect destination");
-    }
-
-    const response = await fetch(current.href, {
-      method: "GET",
-      redirect: "manual",
-      signal: AbortSignal.timeout(20000),
-      headers
-    });
-
-    if ([301, 302, 303, 307, 308].includes(response.status)) {
-      const location = response.headers.get("location");
-
-      if (!location || hop === 8) {
-        throw new Error("Too many Meesho redirects");
-      }
-
-      current = new URL(location, current);
-      continue;
-    }
-
-    return { response, finalUrl: current.href };
-  }
-
-  throw new Error("Meesho redirect limit reached");
-}
-
 app.post("/api/products/import-preview", requireUser, requireAdmin, async (req, res) => {
   try {
     let target;
-
+    try { target = new URL(String(req.body?.url || "")); } catch (_) { return res.status(400).json({ error: "Enter a valid Meesho product link." }); }
+    const allowedHost = host => ["meesho.com", "www.meesho.com"].includes(host.toLowerCase());
+    if (target.protocol !== "https:" || !allowedHost(target.hostname) || target.username || target.password) {
+      return res.status(400).json({ error: "Only an HTTPS Meesho product link is allowed." });
+    }
+    let response;
     try {
-      target = new URL(String(req.body?.url || "").trim());
-    } catch (_) {
-      return res.status(400).json({
-        extracted: false,
-        message: "সঠিক Meesho Product Link দিন।"
+      response = await fetch(target.href, {
+        method: "GET", redirect: "manual", signal: AbortSignal.timeout(9000),
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; SUDIPINDUSTRY-ProductPreview/1.0)", "Accept": "text/html,application/xhtml+xml" }
       });
-    }
-
-    if (
-      target.protocol !== "https:" ||
-      !/(^|\.)meesho\.com$/i.test(target.hostname) ||
-      target.username ||
-      target.password
-    ) {
-      return res.status(400).json({
-        extracted: false,
-        message: "শুধুমাত্র HTTPS Meesho Product Link গ্রহণযোগ্য।"
-      });
-    }
-
-    const { response, finalUrl } = await fetchMeeshoPage(target.href);
-
-    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-
-    if (!response.ok) {
-      console.warn("Meesho HTTP status:", response.status);
-      return res.status(422).json({
-        extracted: false,
-        message: "Meesho Product Page সার্ভার থেকে পাওয়া যায়নি। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
-      });
-    }
-
-    if (
-      !contentType.includes("text/html") &&
-      !contentType.includes("application/xhtml+xml")
-    ) {
-      return res.status(422).json({
-        extracted: false,
-        message: "Meesho থেকে HTML Product Page পাওয়া যায়নি।"
-      });
-    }
-
-    if (!response.body) {
-      return res.status(422).json({
-        extracted: false,
-        message: "Meesho Product Page খালি পাওয়া গেছে।"
-      });
-    }
-
-    const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      total += value.byteLength;
-
-      if (total > 4000000) {
-        await reader.cancel();
-        return res.status(422).json({
-          extracted: false,
-          message: "Product Page খুব বড়। তথ্য হাতে পূরণ করুন।"
-        });
+      if ([301, 302, 303, 307, 308].includes(response.status)) {
+        const next = new URL(response.headers.get("location") || "", target);
+        if (next.protocol !== "https:" || !allowedHost(next.hostname)) return res.status(422).json({ extracted: false, message: "Meesho redirect could not be safely followed. Enter product details manually." });
+        response = await fetch(next.href, { redirect: "manual", signal: AbortSignal.timeout(9000), headers: { "User-Agent": "Mozilla/5.0 (compatible; SUDIPINDUSTRY-ProductPreview/1.0)", "Accept": "text/html,application/xhtml+xml" } });
       }
-
+    } catch (e) {
+      return res.status(422).json({ extracted: false, message: "Meesho তথ্য এখন পাওয়া যাচ্ছে না। Product name, price ও ছবি হাতে দিন।" });
+    }
+    if (!response.ok || !String(response.headers.get("content-type") || "").includes("text/html")) {
+      return res.status(422).json({ extracted: false, message: "Meesho product details পাওয়া যায়নি। হাতে পূরণ করুন।" });
+    }
+    const reader = response.body.getReader(), chunks = []; let total = 0;
+    while (true) {
+      const { done, value } = await reader.read(); if (done) break;
+      total += value.byteLength; if (total > 1800000) { await reader.cancel(); return res.status(422).json({ extracted: false, message: "Product page খুব বড়। তথ্য হাতে পূরণ করুন।" }); }
       chunks.push(Buffer.from(value));
     }
-
     const html = Buffer.concat(chunks).toString("utf8");
-    const product = extractMeeshoProduct(html);
-
-    if (!product.extracted) {
-      console.warn("Meesho page loaded but no product metadata found:", finalUrl);
-
-      return res.status(422).json({
-        extracted: false,
-        message: "Meesho পেজ পাওয়া গেছে, কিন্তু Product Details পাওয়া যায়নি। তথ্য হাতে পূরণ করুন।"
-      });
-    }
-
-    return res.json({
-      ...product,
-      source: "Meesho",
-      message: "Product Preview তৈরি হয়েছে। Upload করার আগে তথ্য যাচাই করুন।"
-    });
-
+    const name = cleanText(decodeHtml(metaValue(html, ["og:title", "twitter:title"])).replace(/\\s*[|–-]\\s*Meesho.*$/i, ""), 120);
+    const description = cleanText(metaValue(html, ["og:description", "description", "twitter:description"]), 1000);
+    const price = meeshoPriceFromHtml(html);
+    return res.json({ extracted: !!(name || price || description), name, description, price, message: name || price || description ? "Available product details extracted. Please verify before publishing." : "Meesho page did not expose public product details. Enter them manually." });
   } catch (e) {
     console.error("Meesho preview error:", e.message);
+    return res.status(500).json({ extracted: false, message: "Could not preview this product. Enter details manually." });
+  }
+});
 
-    return res.status(422).json({
-      extracted: false,
-      message: "Meesho Server থেকে Product Page খোলা যাচ্ছে না। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+
+// ===============================
+// APPROVED MEESHO PRODUCT UPLOAD
+// Saves the product only after the Admin explicitly approves it in the frontend.
+// ===============================
+app.post("/api/products/import-upload", requireUser, requireAdmin, async (req, res) => {
+  try {
+    const b = req.body || {};
+    const name = cleanText(b.name, 120);
+    const cat = cleanText(b.cat, 80);
+    const desc = cleanText(b.desc, 2000);
+    const cost = Number(b.cost);
+    const margin = Number(b.margin);
+    const price = Number(b.price);
+    const image = b.image;
+    const thumb = b.thumb;
+
+    if (name.length < 2 || cat.length < 1 ||
+        !Number.isFinite(cost) || cost <= 0 || cost > 10000000 ||
+        !Number.isFinite(margin) || margin < 0 || margin > 10000000 ||
+        !Number.isFinite(price) || price <= 0 || price > 20000000 ||
+        Math.abs(price - (cost + margin)) > 0.02) {
+      return res.status(400).json({ error: "Check product name, category, cost, profit and selling price." });
+    }
+
+    if (typeof image !== "string" || image.length > 140000 ||
+        !/^data:image\\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(image) ||
+        typeof thumb !== "string" || thumb.length > 28000 ||
+        !/^data:image\\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(thumb)) {
+      return res.status(400).json({ error: "Upload a valid compressed JPEG product photo and thumbnail." });
+    }
+
+    let sourceUrl = "";
+    if (b.sourceUrl) {
+      try {
+        const source = new URL(String(b.sourceUrl));
+        if (source.protocol !== "https:" || !/(^|\\.)meesho\\.com$/i.test(source.hostname) || source.username || source.password) {
+          return res.status(400).json({ error: "Only a valid HTTPS Meesho product link is allowed." });
+        }
+        sourceUrl = source.href.slice(0, 2000);
+      } catch (_) {
+        return res.status(400).json({ error: "Enter a valid Meesho product link." });
+      }
+    }
+
+    const id = "P" + Date.now().toString(36) + crypto.randomBytes(4).toString("hex");
+    const now = new Date().toISOString();
+    const productRef = db.collection("products").doc(id);
+    const imagesRef = db.collection("productImages").doc(id);
+    const batch = db.batch();
+    batch.create(imagesRef, { images: [image] });
+    batch.create(productRef, {
+      id, name, cat,
+      price: Math.round(price * 100) / 100,
+      mrp: Math.round(price * 100) / 100,
+      stock: 10,
+      pop: 50,
+      icon: "📦",
+      hue: 220,
+      desc,
+      opts: [],
+      active: true,
+      sample: false,
+      imgCount: 1,
+      thumb,
+      source: "Meesho",
+      sourceUrl,
+      meeshoCost: Math.round(cost * 100) / 100,
+      resellerProfit: Math.round(margin * 100) / 100,
+      createdAt: now
     });
+    await batch.commit();
+    return res.status(201).json({ ok: true, id, message: "Product uploaded successfully." });
+  } catch (e) {
+    console.error("Meesho product upload error:", e.message);
+    return res.status(500).json({ error: "Could not upload this product. Please try again." });
   }
 });
 
@@ -431,18 +267,10 @@ app.post("/api/products/import-preview", requireUser, requireAdmin, async (req, 
 function cashfreeHeaders() {
   const appId = process.env.CASHFREE_APP_ID, secret = process.env.CASHFREE_SECRET_KEY;
   if (!appId || !secret) throw new Error("Cashfree credentials are not configured on the server.");
-  return {
-    "Content-Type": "application/json",
-    "x-client-id": appId,
-    "x-client-secret": secret,
-    "x-api-version": CASHFREE_API_VERSION
-  };
+  return { "Content-Type": "application/json", "x-client-id": appId, "x-client-secret": secret, "x-api-version": CASHFREE_API_VERSION };
 }
 async function cashfreeRequest(pathname, options = {}) {
-  const response = await fetch(CASHFREE_BASE + pathname, {
-    ...options,
-    headers: { ...cashfreeHeaders(), ...(options.headers || {}) }
-  });
+  const response = await fetch(CASHFREE_BASE + pathname, { ...options, headers: { ...cashfreeHeaders(), ...(options.headers || {}) } });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) {
     console.error("Cashfree API error:", response.status, JSON.stringify(body).slice(0, 1200));
@@ -456,6 +284,8 @@ function makeOrderId() { return "SI" + crypto.randomBytes(16).toString("hex").to
 
 // ===============================
 // MEMBER MANAGEMENT SECURITY
+// Aadhaar/PAN are encrypted and stored only in memberPrivate.
+// Set MEMBER_ENCRYPTION_KEY to exactly 64 hexadecimal characters (32 bytes).
 // ===============================
 function memberEncryptionKey() {
   const raw = String(process.env.MEMBER_ENCRYPTION_KEY || "").trim();
@@ -476,27 +306,17 @@ function decryptMemberValue(value) {
 function maskAadhaar(value) { return "XXXX-XXXX-" + String(value).slice(-4); }
 function maskPan(value) { return String(value).slice(0, 2) + "*****" + String(value).slice(-2); }
 function validMemberPhoto(photo) {
-  return typeof photo === "string" && photo.length <= 140000 && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo);
+  return typeof photo === "string" && photo.length <= 140000 && /^data:image\\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(photo);
 }
 function memberPublicData(x) {
   return {
-    id: x.id,
-    fullName: x.fullName,
-    role: x.role,
-    dob: x.dob,
-    email: x.email,
-    mobile: x.mobile,
-    address: x.address,
-    photo: x.photo || "",
-    status: x.status,
-    siin: x.siin || "",
-    createdAt: x.createdAt || null,
-    approvedAt: x.approvedAt || null,
-    rejectionReason: x.rejectionReason || ""
+    id: x.id, fullName: x.fullName, role: x.role, dob: x.dob,
+    email: x.email, mobile: x.mobile, address: x.address, photo: x.photo || "",
+    status: x.status, siin: x.siin || "", createdAt: x.createdAt || null,
+    approvedAt: x.approvedAt || null, rejectionReason: x.rejectionReason || ""
   };
 }
 
-const CARE_ROLE = "Customer Care Executive";
 const staffCollection = role => role === "Manager" ? "managers" : role === CARE_ROLE ? "careExecutives" : "employeesByEmail";
 
 // Admin creates a member. Sensitive values never enter the public member document.
@@ -512,25 +332,16 @@ app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
     const mobile = cleanText(b.mobile, 10);
     const address = cleanText(b.address, 500);
     const photo = b.photo || "";
-    if (fullName.length < 2 || !["Manager", "Employee", CARE_ROLE].includes(role) || !/^\d{4}-\d{2}-\d{2}$/.test(dob) ||
-        !/^\d{12}$/.test(aadhaar) || (pan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan)) ||
-        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !validPhone(mobile) || address.length < 5 || address.length > 500 || !validMemberPhoto(photo)) {
+    if (fullName.length < 2 || !["Manager", "Employee", CARE_ROLE].includes(role) || !/^\\d{4}-\\d{2}-\\d{2}$/.test(dob) ||
+        !/^\\d{12}$/.test(aadhaar) || (pan && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(pan)) ||
+        !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || !validPhone(mobile) || address.length < 5 || address.length > 500 || !validMemberPhoto(photo)) {
       return res.status(400).json({ error: "Check all fields. Aadhaar must be 12 digits, PAN (if entered) must be valid, mobile must be a 10-digit Indian number and photo must be a compressed JPEG." });
     }
     const existing = await db.collection("members").where("email", "==", email).limit(1).get();
     if (!existing.empty) return res.status(409).json({ error: "A member record already exists for this email." });
-    const privateData = {
-      aadhaar: encryptMemberValue(aadhaar),
-      pan: pan ? encryptMemberValue(pan) : null,
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
-    };
+    const privateData = { aadhaar: encryptMemberValue(aadhaar), pan: pan ? encryptMemberValue(pan) : null, createdAt: admin.firestore.FieldValue.serverTimestamp() };
     const id = crypto.randomUUID();
-    const publicData = {
-      fullName, role, dob, email, mobile, address, photo,
-      status: "Pending", siin: "", rejectionReason: "",
-      createdBy: req.user.uid,
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
-    };
+    const publicData = { fullName, role, dob, email, mobile, address, photo, status: "Pending", siin: "", rejectionReason: "", createdBy: req.user.uid, createdAt: admin.firestore.FieldValue.serverTimestamp() };
     const batch = db.batch();
     batch.create(db.collection("members").doc(id), publicData);
     batch.create(db.collection("memberPrivate").doc(id), privateData);
@@ -554,14 +365,8 @@ app.get("/api/members", requireUser, requireAdmin, async (_req, res) => {
       let aadhaarMasked = "Not available", panMasked = "Not available";
       try {
         const p = await db.collection("memberPrivate").doc(d.id).get();
-        if (p.exists) {
-          const v = p.data();
-          aadhaarMasked = maskAadhaar(decryptMemberValue(v.aadhaar));
-          panMasked = v.pan ? maskPan(decryptMemberValue(v.pan)) : "Not provided";
-        }
-      } catch (e) {
-        console.error("Private member data mask failed:", e.message);
-      }
+        if (p.exists) { const v = p.data(); aadhaarMasked = maskAadhaar(decryptMemberValue(v.aadhaar)); panMasked = v.pan ? maskPan(decryptMemberValue(v.pan)) : "Not provided"; }
+      } catch (e) { console.error("Private member data mask failed:", e.message); }
       const publicRow = memberPublicData(x);
       delete publicRow.photo;
       return { ...publicRow, aadhaarMasked, panMasked };
@@ -574,21 +379,17 @@ app.get("/api/members", requireUser, requireAdmin, async (_req, res) => {
   }
 });
 
-// Admin approves and assigns the SIIN manually.
+// Admin approves and assigns the SIIN manually. Registry + member update are atomic.
 app.post("/api/members/:id/approve", requireUser, requireAdmin, async (req, res) => {
   try {
     const id = cleanText(req.params.id, 80);
     const siin = cleanText(req.body?.siin, 6);
-    if (!/^[0-9]{6}$/.test(siin) || Number(siin) < 100001) {
-      return res.status(400).json({ error: "SIIN must be a 6-digit number starting from 100001." });
-    }
+    if (!/^[0-9]{6}$/.test(siin) || Number(siin) < 100001) return res.status(400).json({ error: "SIIN must be a 6-digit number starting from 100001." });
     const memberRef = db.collection("members").doc(id);
     const registryRef = db.collection("siinRegistry").doc(siin);
     const counterRef = db.collection("memberCounters").doc("siin");
     await db.runTransaction(async tx => {
-      const [memberSnap, registrySnap, counterSnap] = await Promise.all([
-        tx.get(memberRef), tx.get(registryRef), tx.get(counterRef)
-      ]);
+      const [memberSnap, registrySnap, counterSnap] = await Promise.all([tx.get(memberRef), tx.get(registryRef), tx.get(counterRef)]);
       if (!memberSnap.exists) throw new Error("MEMBER_NOT_FOUND");
       const m = memberSnap.data();
       if (m.status !== "Pending") throw new Error("MEMBER_ALREADY_REVIEWED");
@@ -599,529 +400,75 @@ app.post("/api/members/:id/approve", requireUser, requireAdmin, async (req, res)
       const staffRef = db.collection(staffCollection(m.role)).doc(m.email);
       const staffSnap = await tx.get(staffRef);
       const old = staffSnap.exists ? staffSnap.data() : {};
-      tx.create(registryRef, {
-        memberId: id, email: m.email, role: m.role,
-        assignedAt: admin.firestore.FieldValue.serverTimestamp(),
-        assignedBy: req.user.uid
-      });
+      tx.create(registryRef, { memberId: id, email: m.email, role: m.role, assignedAt: admin.firestore.FieldValue.serverTimestamp(), assignedBy: req.user.uid });
       tx.set(counterRef, { lastAssigned: Number(siin), updatedAt: admin.firestore.FieldValue.serverTimestamp() });
-      tx.update(memberRef, {
-        status: "Approved", siin, rejectionReason: "",
-        approvedAt: admin.firestore.FieldValue.serverTimestamp(),
-        approvedBy: req.user.uid
-      });
+      tx.update(memberRef, { status: "Approved", siin, rejectionReason: "", approvedAt: admin.firestore.FieldValue.serverTimestamp(), approvedBy: req.user.uid });
       if (m.role === CARE_ROLE) {
-        tx.set(staffRef, {
-          ...old, email: m.email, name: m.fullName, phone: m.mobile,
-          active: true, trusted: false, linkedUid: old.linkedUid || "",
-          memberId: id, createdAt: old.createdAt || new Date().toISOString()
-        });
+        tx.set(staffRef, { ...old, email: m.email, name: m.fullName, phone: m.mobile, active: true, trusted: false, linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
       } else if (m.role === "Manager") {
-        tx.set(staffRef, {
-          ...old, email: m.email, name: m.fullName, active: true,
-          linkedUid: old.linkedUid || "", memberId: id,
-          createdAt: old.createdAt || new Date().toISOString()
-        });
+        tx.set(staffRef, { ...old, email: m.email, name: m.fullName, active: true, linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
       } else {
-        tx.set(staffRef, {
-          ...old, email: m.email, name: m.fullName, phone: m.mobile,
-          status: "Active", linkedUid: old.linkedUid || "",
-          memberId: id, createdAt: old.createdAt || new Date().toISOString()
-        });
+        tx.set(staffRef, { ...old, email: m.email, name: m.fullName, phone: m.mobile, status: "Active", linkedUid: old.linkedUid || "", memberId: id, createdAt: old.createdAt || new Date().toISOString() });
       }
     });
     return res.json({ ok: true, siin, message: "Member approved and SIIN assigned." });
   } catch (e) {
-    const nextMatch = String(e.message || "").match(/^SIIN_NOT_NEXT:(\d{6})$/);
-    const msg = e.message === "SIIN_ALREADY_USED"
-      ? "This SIIN is already assigned. Enter another unique number."
-      : nextMatch ? "The next sequential SIIN must be " + nextMatch[1] + "."
-      : e.message === "MEMBER_NOT_FOUND" ? "Member not found."
-      : e.message === "MEMBER_ALREADY_REVIEWED" ? "This member has already been reviewed."
-      : "Could not approve this member.";
-    if (!["SIIN_ALREADY_USED", "MEMBER_NOT_FOUND", "MEMBER_ALREADY_REVIEWED"].includes(e.message) && !nextMatch) {
-      console.error("Approve member error:", e.message);
-    }
-    return res.status(e.message === "SIIN_ALREADY_USED" || nextMatch ? 409 : e.message === "MEMBER_NOT_FOUND" ? 404 : 400).json({ error: msg });
+    const known = {
+      MEMBER_NOT_FOUND: [404, "Member not found."],
+      MEMBER_ALREADY_REVIEWED: [409, "This member has already been reviewed."],
+      SIIN_ALREADY_USED: [409, "This SIIN is already assigned."]
+    };
+    if (known[e.message]) return res.status(known[e.message][0]).json({ error: known[e.message][1] });
+    if (String(e.message).startsWith("SIIN_NOT_NEXT:")) return res.status(409).json({ error: "Next available SIIN is " + e.message.split(":")[1] + "." });
+    console.error("Approve member error:", e.message);
+    return res.status(500).json({ error: "Could not approve member." });
   }
 });
 
+// Admin rejects a pending member.
 app.post("/api/members/:id/reject", requireUser, requireAdmin, async (req, res) => {
   try {
-    const id = cleanText(req.params.id, 80), reason = cleanText(req.body?.reason, 500);
+    const id = cleanText(req.params.id, 80);
+    const reason = cleanText(req.body?.reason, 300);
+    if (reason.length < 3) return res.status(400).json({ error: "Enter a rejection reason." });
     const ref = db.collection("members").doc(id);
     const snap = await ref.get();
     if (!snap.exists) return res.status(404).json({ error: "Member not found." });
-    if (snap.data().status !== "Pending") return res.status(400).json({ error: "This member has already been reviewed." });
-    await ref.update({
-      status: "Rejected", rejectionReason: reason,
-      rejectedAt: admin.firestore.FieldValue.serverTimestamp(),
-      rejectedBy: req.user.uid
-    });
-    return res.json({ ok: true, message: "Member rejected." });
+    if (snap.data().status !== "Pending") return res.status(409).json({ error: "This member has already been reviewed." });
+    await ref.update({ status: "Rejected", rejectionReason: reason, rejectedAt: admin.firestore.FieldValue.serverTimestamp(), rejectedBy: req.user.uid });
+    return res.json({ ok: true });
   } catch (e) {
     console.error("Reject member error:", e.message);
     return res.status(500).json({ error: "Could not reject member." });
   }
 });
 
-for (const [action, from, to] of [["deactivate", "Approved", "Deactivated"], ["reactivate", "Deactivated", "Approved"]]) {
-  app.post("/api/members/:id/" + action, requireUser, requireAdmin, async (req, res) => {
-    try {
-      const memberRef = db.collection("members").doc(cleanText(req.params.id, 80));
-      const active = to === "Approved";
-      await db.runTransaction(async tx => {
-        const memberSnap = await tx.get(memberRef);
-        if (!memberSnap.exists) throw new Error("MEMBER_NOT_FOUND");
-        const m = memberSnap.data();
-        if (m.status !== from) throw new Error("WRONG_STATUS");
-        const isManagerRole = m.role === "Manager";
-        const staffRef = db.collection(staffCollection(m.role)).doc(m.email);
-        const usesActive = isManagerRole || m.role === CARE_ROLE;
-        const profiles = usesActive ? null : await tx.get(db.collection("employees").where("email", "==", m.email));
-        const stamp = new Date().toISOString();
-        const change = usesActive ? { active } : { status: active ? "Active" : "Inactive" };
-        tx.update(memberRef, {
-          status: to,
-          [action + "dAt"]: admin.firestore.FieldValue.serverTimestamp(),
-          [action + "dBy"]: req.user.uid
-        });
-        tx.set(staffRef, { ...change, email: m.email, updatedAt: stamp }, { merge: true });
-        if (profiles) profiles.docs.forEach(d => tx.update(d.ref, { ...change, updatedAt: stamp }));
-      });
-      return res.json({ ok: true, status: to });
-    } catch (e) {
-      if (e.message === "MEMBER_NOT_FOUND") return res.status(404).json({ error: "Member not found." });
-      if (e.message === "WRONG_STATUS") return res.status(400).json({ error: "Only an " + from + " member can be " + action + "d. Reload the list." });
-      console.error("Member " + action + " error:", e.message);
-      return res.status(500).json({ error: "Could not " + action + " this member." });
-    }
-  });
-}
-
-app.get("/api/members/me/card", requireUser, async (req, res) => {
+// Member reads their own record. Private Aadhaar/PAN are never returned.
+app.get("/api/members/me", requireUser, async (req, res) => {
   try {
-    if (!req.user.email_verified) return res.status(403).json({ error: "Please verify your email first. Sign in with Google using the same email." });
-    const email = String(req.user.email || "").toLowerCase();
-    if (!email) return res.status(404).json({ error: "No approved member ID card was found." });
-    const snap = await db.collection("members").where("email", "==", email).where("status", "==", "Approved").limit(1).get();
-    if (snap.empty) return res.status(404).json({ error: "No approved member ID card was found for this account." });
-    const doc = snap.docs[0], ref = doc.ref;
-    await db.runTransaction(async tx => {
-      const fresh = await tx.get(ref);
-      const linkedUid = fresh.data()?.linkedUid || "";
-      if (linkedUid && linkedUid !== req.user.uid) throw new Error("MEMBER_LINKED_TO_OTHER_ACCOUNT");
-      if (!linkedUid) tx.update(ref, { linkedUid: req.user.uid, linkedAt: admin.firestore.FieldValue.serverTimestamp() });
-    });
-    const x = { id: doc.id, ...doc.data() };
-    return res.json({ member: memberPublicData(x) });
+    const email = cleanText(req.user.email || "", 254).toLowerCase();
+    const snap = await db.collection("members").where("email", "==", email).limit(1).get();
+    if (snap.empty) return res.status(404).json({ error: "Member record not found." });
+    const d = snap.docs[0];
+    return res.json(memberPublicData({ id: d.id, ...d.data() }));
   } catch (e) {
-    if (e.message === "MEMBER_LINKED_TO_OTHER_ACCOUNT") return res.status(403).json({ error: "This member record is linked to another account." });
-    console.error("Member card fetch error:", e.message);
-    return res.status(500).json({ error: "Could not load your ID card." });
+    console.error("Member self lookup error:", e.message);
+    return res.status(500).json({ error: "Could not load your member record." });
   }
 });
 
-app.get("/api/members/:id/card", requireUser, requireAdmin, async (req, res) => {
+// ===============================
+// MEMBER STATUS / PROFILE
+// ===============================
+app.get("/api/member/status", requireUser, async (req, res) => {
   try {
-    const snap = await db.collection("members").doc(cleanText(req.params.id, 80)).get();
-    if (!snap.exists || snap.data().status !== "Approved") return res.status(404).json({ error: "Approved member card not found." });
-    return res.json({ member: memberPublicData({ id: snap.id, ...snap.data() }) });
+    const email = cleanText(req.user.email || "", 254).toLowerCase();
+    const snap = await db.collection("members").where("email", "==", email).limit(1).get();
+    if (snap.empty) return res.json({ registered: false });
+    const d = snap.docs[0], m = d.data();
+    return res.json({ registered: true, id: d.id, status: m.status, role: m.role, siin: m.siin || "", rejectionReason: m.rejectionReason || "" });
   } catch (e) {
-    console.error("Admin card fetch error:", e.message);
-    return res.status(500).json({ error: "Could not load this ID card." });
+    console.error("Member status error:", e.message);
+    return res.status(500).json({ error: "Could not load member status." });
   }
-});
-
-// ===============================
-// CUSTOMER CARE EXECUTIVE
-// ===============================
-const CARE_OUTCOMES = ["Customer Confirmed", "Customer Rejected", "Call Not Received", "Other"];
-const REC_MAX = 6 * 1024 * 1024, REC_CHUNK = 900 * 1024, REC_DAYS = 90;
-const careFail = (status, message) => Object.assign(new Error(message), { status });
-const careRoute = fn => async (req, res) => {
-  try { await fn(req, res); }
-  catch (e) {
-    if (!e.status) console.error("Customer care error:", e.message);
-    res.status(e.status || 500).json({ error: e.status ? e.message : "Customer care request failed. Please try again." });
-  }
-};
-async function careExecutive(req) {
-  const email = String(req.user.email || "").toLowerCase();
-  if (!email || !req.user.email_verified) return null;
-  const ref = db.collection("careExecutives").doc(email), snap = await ref.get();
-  if (!snap.exists || snap.data().active !== true) return null;
-  const x = snap.data();
-  if (x.linkedUid && x.linkedUid !== req.user.uid) return null;
-  if (!x.linkedUid) await ref.update({ linkedUid: req.user.uid });
-  return { email, name: x.name || "", trusted: x.trusted === true };
-}
-const requireCare = fn => careRoute(async (req, res) => {
-  const me = await careExecutive(req);
-  if (!me) throw careFail(403, "This page is only for an active Customer Care Executive. Sign in with Google using your member email.");
-  await fn(req, res, me);
-});
-async function ownTask(tx, ref, me) {
-  const snap = await tx.get(ref);
-  if (!snap.exists || snap.data().execEmail !== me.email) throw careFail(404, "Task not found.");
-  if (!["Open", "Returned"].includes(snap.data().status)) throw careFail(409, "This task was already submitted.");
-  return snap.data();
-}
-async function prepareOrderChange(tx, task, outcome, byUid) {
-  if (!task.orderId || !["Customer Confirmed", "Customer Rejected"].includes(outcome)) return () => {};
-  const ref = db.collection("orders").doc(task.orderId), snap = await tx.get(ref);
-  if (!snap.exists) throw careFail(409, "The order no longer exists.");
-  const o = snap.data(), at = new Date().toISOString();
-  if (o.status !== "New") throw careFail(409, "This order is already " + o.status + ".");
-  const history = status => [...(Array.isArray(o.statusHistory) ? o.statusHistory : []), { status, at }].slice(-30);
-  if (outcome === "Customer Rejected") {
-    const u = { status: "Cancelled", remarks: "Cancelled after confirmation call.", statusHistory: history("Cancelled") };
-    if (o.paymentStatus === "Verified") Object.assign(u, { refundAmountDue: Number(o.total) || 0, refundStatus: "Pending" });
-    return () => tx.update(ref, u);
-  }
-  if (["Online QR", "Cashfree"].includes(o.payment) && o.paymentStatus !== "Verified") throw careFail(409, "Payment is not verified, so this order cannot be confirmed.");
-  const wanted = new Map();
-  if (!o.stockAdjusted) for (const i of o.items || []) wanted.set(String(i.id), (wanted.get(String(i.id)) || 0) + Number(i.qty || 0));
-  const products = [];
-  for (const [id, qty] of wanted) {
-    const p = await tx.get(db.collection("products").doc(id));
-    if (p.exists && !p.data().sample) products.push({ ref: p.ref, stock: Math.max(0, (Number(p.data().stock) || 0) - qty) });
-  }
-  return () => {
-    products.forEach(p => tx.update(p.ref, { stock: p.stock }));
-    tx.update(ref, {
-      status: "Confirmed", remarks: "", stockAdjusted: true,
-      cancellationCharge: task.cancellationCharge, returnCharge: task.returnCharge,
-      chargesSetAt: at, chargesSetBy: byUid, statusHistory: history("Confirmed")
-    });
-  };
-}
-
-app.get("/api/care/me", requireUser, careRoute(async (req, res) => {
-  const me = await careExecutive(req);
-  res.json({ isCare: !!me });
-}));
-app.get("/api/care/admin", requireUser, requireAdmin, careRoute(async (_req, res) => {
-  const old = await db.collection("callRecordings").where("uploadedAtMs", "<", Date.now() - REC_DAYS * 86400000).limit(20).get();
-  for (const d of old.docs) {
-    const chunks = await d.ref.collection("chunks").get();
-    for (const c of chunks.docs) await c.ref.delete();
-    await d.ref.delete();
-    const taskRef = db.collection("careTasks").doc(d.data().taskId), t = await taskRef.get();
-    if (t.exists && t.data().recordingId === d.id) await taskRef.update({ hasRecording: false, recordingExpired: true });
-  }
-  const [execs, tasks] = await Promise.all([
-    db.collection("careExecutives").get(),
-    db.collection("careTasks").orderBy("createdAtMs", "desc").limit(300).get()
-  ]);
-  res.json({
-    executives: execs.docs.map(d => ({
-      email: d.id, name: d.data().name || "",
-      active: d.data().active === true, trusted: d.data().trusted === true
-    })),
-    tasks: tasks.docs.map(d => ({ id: d.id, ...d.data() }))
-  });
-}));
-app.post("/api/care/trust", requireUser, requireAdmin, careRoute(async (req, res) => {
-  const ref = db.collection("careExecutives").doc(cleanText(req.body?.email, 254).toLowerCase() || "-");
-  if (!(await ref.get()).exists) throw careFail(404, "Executive not found.");
-  await ref.update({ trusted: req.body.trusted === true, trustedChangedAt: new Date().toISOString() });
-  res.json({ ok: true });
-}));
-app.post("/api/care/assign", requireUser, requireAdmin, careRoute(async (req, res) => {
-  const b = req.body || {}, email = cleanText(b.email, 254).toLowerCase();
-  const exec = await db.collection("careExecutives").doc(email || "-").get();
-  if (!exec.exists || exec.data().active !== true) throw careFail(400, "Choose an active executive.");
-  const base = {
-    execEmail: email, execName: exec.data().name || "", status: "Open",
-    outcome: "", remarks: "", adminNote: "", hasRecording: false, createdBy: req.user.uid
-  };
-  if (Array.isArray(b.orderIds)) {
-    const cc = Number(b.cancellationCharge), rc = Number(b.returnCharge);
-    if (b.orderIds.length < 1 || b.orderIds.length > 50) throw careFail(400, "Choose 1 to 50 orders.");
-    if ([b.cancellationCharge, b.returnCharge].some(v => v === "" || v === null || v === undefined) ||
-        !(cc >= 0 && cc <= 100000 && rc >= 0 && rc <= 100000)) {
-      throw careFail(400, "Enter Cancellation and Return Charges (0 if none).");
-    }
-    let assigned = 0;
-    for (const raw of b.orderIds) {
-      const orderId = cleanText(raw, 60);
-      if (!/^[A-Za-z0-9_-]+$/.test(orderId)) continue;
-      const done = await db.runTransaction(async tx => {
-        const lockRef = db.collection("careOrderLocks").doc(orderId);
-        const [order, lock] = await Promise.all([
-          tx.get(db.collection("orders").doc(orderId)), tx.get(lockRef)
-        ]);
-        if (!order.exists || order.data().status !== "New") return false;
-        if (lock.exists) {
-          const prev = await tx.get(db.collection("careTasks").doc(lock.data().taskId));
-          if (prev.exists && prev.data().status !== "Completed") return false;
-        }
-        const o = order.data(), id = crypto.randomUUID();
-        tx.set(db.collection("careTasks").doc(id), {
-          ...base, type: "order", orderId, purpose: "Order confirmation",
-          customerName: cleanText(o.name, 80), customerPhone: cleanText(o.phone, 10),
-          customerAddress: cleanText(o.address, 300) + ", PIN " + cleanText(o.pin, 6),
-          items: (o.items || []).map(i => cleanText(i.name || i.id, 120) +
-            (i.size ? " (" + cleanText(i.size, 30) + ")" : "") + " × " + Number(i.qty)).join(", ").slice(0, 1000),
-          total: Number(o.total) || 0, payment: cleanText(o.payment, 40),
-          cancellationCharge: cc, returnCharge: rc, createdAtMs: Date.now()
-        });
-        tx.set(lockRef, { taskId: id });
-        return true;
-      });
-      if (done) assigned++;
-    }
-    return res.json({ ok: true, assigned });
-  }
-  const purpose = cleanText(b.purpose, 500);
-  const customerName = cleanText(b.customerName, 80);
-  const customerPhone = cleanText(b.customerPhone, 10);
-  if (purpose.length < 3 || !validPhone(customerPhone)) {
-    throw careFail(400, "Enter the call purpose and a 10-digit mobile number.");
-  }
-  await db.collection("careTasks").doc(crypto.randomUUID()).set({
-    ...base, type: "custom", orderId: "", purpose, customerName, customerPhone, createdAtMs: Date.now()
-  });
-  res.json({ ok: true, assigned: 1 });
-}));
-app.get("/api/care/tasks", requireUser, requireCare(async (_req, res, me) => {
-  const snap = await db.collection("careTasks").where("execEmail", "==", me.email).get();
-  const tasks = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-    .sort((a, b) => b.createdAtMs - a.createdAtMs).slice(0, 200)
-    .map(t => ["Open", "Returned"].includes(t.status)
-      ? t
-      : { id: t.id, purpose: t.purpose, orderId: t.orderId, status: t.status, outcome: t.outcome });
-  res.json({ trusted: me.trusted, tasks });
-}));
-app.post("/api/care/tasks/:id/recording", requireUser,
-  express.raw({ type: "application/octet-stream", limit: REC_MAX }),
-  requireCare(async (req, res, me) => {
-    const id = cleanText(req.params.id, 80), data = req.body;
-    const type = cleanText(req.query.type, 60).toLowerCase();
-    if (!/^(audio\/[a-z0-9.+-]+|video\/(mp4|3gpp))$/.test(type)) throw careFail(400, "Choose an audio recording file.");
-    if (!Buffer.isBuffer(data) || data.length < 100 || data.length > REC_MAX) throw careFail(400, "The recording must be smaller than 6 MB.");
-    const taskRef = db.collection("careTasks").doc(id);
-    await db.runTransaction(async tx => { await ownTask(tx, taskRef, me); });
-    const recId = id + "_" + Date.now();
-    const rec = db.collection("callRecordings").doc(recId);
-    const chunks = Math.ceil(data.length / REC_CHUNK);
-    await rec.set({ taskId: id, type, size: data.length, chunks, uploadedBy: me.email, uploadedAtMs: Date.now() });
-    for (let i = 0; i < chunks; i++) {
-      await rec.collection("chunks").doc(String(i)).set({ data: data.subarray(i * REC_CHUNK, (i + 1) * REC_CHUNK) });
-    }
-    await db.runTransaction(async tx => {
-      await ownTask(tx, taskRef, me);
-      tx.update(taskRef, { hasRecording: true, recordingId: recId, recordingExpired: false });
-    });
-    res.json({ ok: true });
-  })
-);
-app.post("/api/care/tasks/:id/result", requireUser, requireCare(async (req, res, me) => {
-  const outcome = cleanText(req.body?.outcome, 40), remarks = cleanText(req.body?.remarks, 500);
-  if (!CARE_OUTCOMES.includes(outcome)) throw careFail(400, "Choose the call result.");
-  if (outcome === "Other" && remarks.length < 3) throw careFail(400, "Remarks are required for Other.");
-  const ref = db.collection("careTasks").doc(cleanText(req.params.id, 80));
-  const status = await db.runTransaction(async tx => {
-    const task = await ownTask(tx, ref, me);
-    if (outcome !== "Call Not Received" && !task.hasRecording) throw careFail(400, "Upload the call recording first.");
-    const direct = me.trusted && outcome === "Customer Confirmed";
-    const apply = direct ? await prepareOrderChange(tx, task, outcome, req.user.uid) : () => {};
-    apply();
-    const next = direct ? "Completed" : "Submitted";
-    tx.update(ref, { status: next, outcome, remarks, direct, submittedAt: new Date().toISOString() });
-    return next;
-  });
-  res.json({ ok: true, status });
-}));
-app.post("/api/care/tasks/:id/review", requireUser, requireAdmin, careRoute(async (req, res) => {
-  const decision = cleanText(req.body?.decision, 10), note = cleanText(req.body?.note, 300);
-  if (!["approve", "return", "close"].includes(decision)) throw careFail(400, "Invalid decision.");
-  const ref = db.collection("careTasks").doc(cleanText(req.params.id, 80));
-  await db.runTransaction(async tx => {
-    const snap = await tx.get(ref);
-    if (!snap.exists) throw careFail(404, "Task not found.");
-    const task = snap.data();
-    if (decision !== "close" && task.status !== "Submitted") throw careFail(409, "This task is not waiting for verification.");
-    if (task.status === "Completed") throw careFail(409, "This task is already completed.");
-    const apply = decision === "approve" ? await prepareOrderChange(tx, task, task.outcome, req.user.uid) : () => {};
-    apply();
-    tx.update(ref, {
-      status: decision === "return" ? "Returned" : "Completed",
-      adminNote: note, reviewedAt: new Date().toISOString(),
-      reviewedBy: req.user.uid, closedWithoutChange: decision === "close"
-    });
-  });
-  res.json({ ok: true });
-}));
-app.get("/api/care/tasks/:id/recording", requireUser, requireAdmin, careRoute(async (req, res) => {
-  const task = await db.collection("careTasks").doc(cleanText(req.params.id, 80)).get();
-  if (!task.exists || !task.data().hasRecording) throw careFail(404, "Recording not found.");
-  const rec = db.collection("callRecordings").doc(task.data().recordingId);
-  const meta = await rec.get();
-  if (!meta.exists) throw careFail(404, "Recording not found.");
-  const parts = [];
-  for (let i = 0; i < meta.data().chunks; i++) {
-    parts.push(Buffer.from((await rec.collection("chunks").doc(String(i)).get()).data().data));
-  }
-  res.setHeader("Content-Type", meta.data().type);
-  res.setHeader("Cache-Control", "no-store");
-  res.send(Buffer.concat(parts));
-}));
-
-// ===============================
-// VERIFY PAID ORDER
-// ===============================
-async function confirmPaidOrder(orderId) {
-  if (typeof orderId !== "string" || !/^SI[0-9A-F]{32}$/.test(orderId)) return false;
-  const ref = db.collection("orders").doc(orderId), snap = await ref.get();
-  if (!snap.exists) return false;
-  const order = snap.data();
-  if (order.payment !== "Cashfree" || order.paymentStatus === "Verified") return false;
-  const [cfOrder, payments] = await Promise.all([
-    cashfreeRequest("/orders/" + encodeURIComponent(orderId)),
-    cashfreeRequest("/orders/" + encodeURIComponent(orderId) + "/payments")
-  ]);
-  const successful = Array.isArray(payments) && payments.some(p =>
-    p && p.cf_payment_status === "SUCCESS" &&
-    Number(p.order_amount) === Number(order.total) && p.payment_currency === "INR"
-  );
-  if (cfOrder.order_status !== "PAID" || !successful ||
-      Number(cfOrder.order_amount) !== Number(order.total) || cfOrder.order_currency !== "INR") return false;
-  await ref.update({
-    paymentStatus: "Verified", cashfreeStatus: "PAID",
-    paidAt: admin.firestore.FieldValue.serverTimestamp()
-  });
-  return true;
-}
-
-// ===============================
-// HEALTH + HOMEPAGE
-// ===============================
-app.get("/health", (_req, res) => res.json({ ok: true, service: "sudip-industry-payments" }));
-const INDEX_FILE = path.join(__dirname, "index.html");
-app.get("/", (_req, res) => {
-  if (!fs.existsSync(INDEX_FILE)) return res.status(404).send("index.html not found. Please check your GitHub repository.");
-  res.sendFile(INDEX_FILE);
-});
-app.get("/index.html", (_req, res) => res.sendFile(INDEX_FILE));
-app.get("/panel", (req, res) => {
-  if (req.path.endsWith("/")) return res.redirect(301, "/panel");
-  res.sendFile(INDEX_FILE);
-});
-for (const name of ["manifest.webmanifest", "icon-192.png", "icon-512.png", "icon-maskable-512.png"]) {
-  app.get("/" + name, (_req, res) => {
-    if (name.endsWith(".webmanifest")) res.type("application/manifest+json");
-    res.sendFile(path.join(__dirname, name));
-  });
-}
-app.get("/.well-known/assetlinks.json", (_req, res) => {
-  const file = path.join(__dirname, "assetlinks.json");
-  if (!fs.existsSync(file)) return res.status(404).json({ error: "assetlinks.json not added yet." });
-  res.sendFile(file);
-});
-
-// ===============================
-// CREATE CASHFREE ORDER
-// ===============================
-app.post("/api/payments/create-order", requireUser, async (req, res) => {
-  try {
-    const { customer = {}, items = [] } = req.body || {};
-    const name = cleanText(customer.name, 80);
-    const phone = cleanText(customer.phone, 10);
-    const address = cleanText(customer.address, 300);
-    const pin = cleanText(customer.pin, 6);
-    if (name.length < 2 || !validPhone(phone) || address.length < 5 || !/^\d{6}$/.test(pin)) {
-      return res.status(400).json({ error: "Please check your name, phone, address and PIN code." });
-    }
-    if (!Array.isArray(items) || items.length < 1 || items.length > 50) {
-      return res.status(400).json({ error: "Your cart is empty or invalid." });
-    }
-    const cleanItems = [];
-    let total = 0;
-    for (const item of items) {
-      const productId = cleanText(item?.id, 100), qty = Number(item?.qty);
-      if (!productId || !Number.isInteger(qty) || qty < 1 || qty > 100) {
-        return res.status(400).json({ error: "An item in your cart is invalid." });
-      }
-      const productSnap = await db.collection("products").doc(productId).get();
-      if (!productSnap.exists) return res.status(400).json({ error: "A product in your cart is no longer available." });
-      const product = productSnap.data(), price = Number(product.price), stock = Number(product.stock);
-      if (product.sample || !Number.isFinite(price) || price < 0 || (Number.isFinite(stock) && stock < qty)) {
-        return res.status(400).json({ error: "A product is unavailable or has insufficient stock." });
-      }
-      const line = { id: productId, name: cleanText(product.name, 120), price, qty };
-      if (item.size !== undefined && item.size !== null && item.size !== "") {
-        const size = cleanText(item.size, 30);
-        if (!size) return res.status(400).json({ error: "Invalid product size." });
-        line.size = size;
-      }
-      cleanItems.push(line);
-      total += price * qty;
-    }
-    total = Math.round((total + Number.EPSILON) * 100) / 100;
-    if (!Number.isFinite(total) || total <= 0 || total > 1000000) {
-      return res.status(400).json({ error: "Invalid order total." });
-    }
-    const orderId = makeOrderId();
-    const order = {
-      ownerId: req.user.uid, email: cleanText(req.user.email || "", 254),
-      name, phone, address, pin, items: cleanItems, total,
-      payment: "Cashfree", paymentStatus: "Pending", status: "New",
-      cashfreeOrderId: orderId, createdAt: admin.firestore.FieldValue.serverTimestamp()
-    };
-    await db.collection("orders").doc(orderId).create(order);
-    try {
-      const cfOrder = await cashfreeRequest("/orders", {
-        method: "POST",
-        headers: { "x-idempotency-key": crypto.randomUUID() },
-        body: JSON.stringify({
-          order_id: orderId,
-          order_amount: total,
-          order_currency: "INR",
-          customer_details: {
-            customer_id: req.user.uid.slice(0, 50),
-            customer_name: name,
-            customer_email: cleanText(req.user.email || "customer@sudip-industry.invalid", 254),
-            customer_phone: phone
-          },
-          order_meta: {
-            return_url: SITE_URL + "/?payment=return&order_id=" + encodeURIComponent(orderId),
-            notify_url: process.env.CASHFREE_WEBHOOK_URL || undefined
-          },
-          order_note: "SUDIP INDUSTRY order " + orderId
-        })
-      });
-      if (!cfOrder.payment_session_id) throw new Error("Cashfree did not return a payment session.");
-      await db.collection("orders").doc(orderId).update({ cashfreePaymentSessionId: cfOrder.payment_session_id });
-      return res.json({ orderId, paymentSessionId: cfOrder.payment_session_id });
-    } catch (err) {
-      await db.collection("orders").doc(orderId).update({
-        paymentStatus: "Failed", cashfreeError: cleanText(err.message, 200)
-      }).catch(() => {});
-      throw err;
-    }
-  } catch (err) {
-    console.error("Create order error:", err.message);
-    return res.status(400).json({ error: err.message || "Unable to start payment. Please try again." });
-  }
-});
-app.post("/api/payments/verify", requireUser, async (req, res) => {
-  try {
-    const orderId = cleanText(req.body?.orderId, 40);
-    if (!/^SI[0-9A-F]{32}$/.test(orderId)) return res.status(400).json({ error: "Invalid order ID." });
-    const ref = db.collection("orders").doc(orderId), snap = await ref.get();
-    if (!snap.exists || snap.data().ownerId !== req.user.uid) return res.status(404).json({ error: "Order not found." });
-    await confirmPaidOrder(orderId);
-    const fresh = await ref.get(), data = fresh.data();
-    return res.json({ orderId, paymentStatus: data.paymentStatus, orderStatus: data.status });
-  } catch (err) {
-    console.error("Verify payment error:", err.message);
-    return res.status(502).json({ error: "Payment confirmation is still pending. Please refresh My Orders shortly." });
-  }
-});
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log("SUDIP INDUSTRY server listening on port", PORT);
-  console.log("Website URL:", SITE_URL);
 });
