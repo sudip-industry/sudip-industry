@@ -124,7 +124,7 @@ app.get("/api/admins", requireUser, requireAdmin, async (_req, res) => {
   }
 });
 
-app.post("/api/admins", requireUser, requireAdmin, async (req, res) => {
+app.post("/api/admins", requireUser, requireAdmin, requirePrimaryAdmin, async (req, res) => {
   try {
     const email = cleanText(req.body?.email, 254).toLowerCase();
     if (!/^[a-z0-9._%+-]+@gmail\.com$/i.test(email)) {
@@ -151,6 +151,186 @@ app.post("/api/admins", requireUser, requireAdmin, async (req, res) => {
   } catch (e) {
     console.error("Add Admin error:", e.message);
     return res.status(500).json({ error: "Could not add this Admin." });
+  }
+});
+
+// ===============================
+// ADMIN BY EMAIL (only the Primary Admin can invite or revoke)
+// adminInvites and accountCreationHistory are written only by this server.
+// ===============================
+async function requirePrimaryAdmin(req, res, next) {
+  if (String(req.user?.email || "").toLowerCase() !== ADMIN_EMAIL) {
+    return res.status(403).json({ error: "Only the Primary Admin can do this." });
+  }
+  return next();
+}
+
+app.get("/api/admin-invites", requireUser, requireAdmin, async (req, res) => {
+  try {
+    const [inviteSnap, adminSnap] = await Promise.all([db.collection("adminInvites").get(), db.collection("admins").get()]);
+    const list = new Map();
+    inviteSnap.docs.forEach(d => {
+      const x = d.data();
+      list.set(d.id, { email: d.id, linkedUid: x.linkedUid || "", createdAt: x.createdAt || "", status: x.active !== true ? "Revoked" : x.linkedUid ? "Active" : "Invited" });
+    });
+    for (const d of adminSnap.docs) {
+      const x = d.data();
+      let email = String(x.email || "").toLowerCase();
+      if (!email) { try { email = String((await admin.auth().getUser(d.id)).email || "").toLowerCase(); } catch (_) {} }
+      if (email === ADMIN_EMAIL) continue;
+      const row = list.get(email);
+      if (row && row.linkedUid === d.id) continue;
+      if (x.active === true) list.set("uid:" + d.id, { email, linkedUid: d.id, createdAt: x.createdAt || "", status: "Added directly" });
+    }
+    const admins = [...list.values()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return res.json({ primaryEmail: ADMIN_EMAIL, canManage: String(req.user.email || "").toLowerCase() === ADMIN_EMAIL, admins });
+  } catch (e) {
+    console.error("List admin invitations error:", e.message);
+    return res.status(500).json({ error: "Could not load Admin invitations." });
+  }
+});
+
+app.post("/api/admin-invites", requireUser, requireAdmin, requirePrimaryAdmin, async (req, res) => {
+  try {
+    const email = cleanText(req.body?.email, 160).toLowerCase();
+    if (!/^[^\s@\/]+@[^\s@\/]+\.[^\s@\/]+$/.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
+    if (email === ADMIN_EMAIL) return res.status(400).json({ error: "The Primary Admin cannot be invited or changed." });
+    const ref = db.collection("adminInvites").doc(email);
+    const old = await ref.get();
+    if (old.exists && old.data().active === true) return res.status(409).json({ error: "This email is already invited." });
+    const time = new Date().toISOString();
+    await ref.set({ email, active: true, linkedUid: "", createdAt: time, updatedAt: time, invitedByUid: req.user.uid });
+    return res.status(201).json({ ok: true });
+  } catch (e) {
+    console.error("Invite Admin error:", e.message);
+    return res.status(500).json({ error: "Could not save the invitation." });
+  }
+});
+
+app.post("/api/admin-invites/revoke", requireUser, requireAdmin, requirePrimaryAdmin, async (req, res) => {
+  try {
+    const email = cleanText(req.body?.email, 160).toLowerCase();
+    const uids = new Set();
+    const givenUid = cleanText(req.body?.uid, 128);
+    if (/^[A-Za-z0-9_-]+$/.test(givenUid)) uids.add(givenUid);
+    if (email === ADMIN_EMAIL || uids.has(req.user.uid)) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+    const inviteRef = /^[^\s@\/]+@[^\s@\/]+$/.test(email) ? db.collection("adminInvites").doc(email) : null;
+    const invite = inviteRef ? await inviteRef.get() : null;
+    if (invite?.exists && invite.data().linkedUid) uids.add(invite.data().linkedUid);
+    if (email) (await db.collection("admins").where("email", "==", email).get()).docs.forEach(d => uids.add(d.id));
+    // Never touch the Primary Admin, whatever was sent.
+    for (const id of [...uids]) {
+      let owner = "";
+      try { owner = String((await admin.auth().getUser(id)).email || "").toLowerCase(); } catch (_) {}
+      if (id === req.user.uid || owner === ADMIN_EMAIL) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+    }
+    if (!invite?.exists && !uids.size) return res.status(404).json({ error: "Admin invitation not found." });
+    const time = new Date().toISOString();
+    const batch = db.batch();
+    if (invite?.exists) batch.set(inviteRef, { active: false, revokedAt: time, updatedAt: time }, { merge: true });
+    for (const id of uids) {
+      const ref = db.collection("admins").doc(id);
+      if ((await ref.get()).exists) batch.set(ref, { active: false, revokedAt: time, updatedAt: time }, { merge: true });
+    }
+    await batch.commit();
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error("Revoke Admin error:", e.message);
+    return res.status(500).json({ error: "Could not revoke Admin access." });
+  }
+});
+
+// Called after sign-in: links the UID of a verified, invited email and grants Admin access.
+app.post("/api/admin-invites/claim", requireUser, async (req, res) => {
+  try {
+    const email = String(req.user.email || "").toLowerCase();
+    if (!email || email === ADMIN_EMAIL || email.includes("/")) return res.json({ admin: false });
+    const inviteRef = db.collection("adminInvites").doc(email);
+    const adminRef = db.collection("admins").doc(req.user.uid);
+    const result = await db.runTransaction(async tx => {
+      const invite = await tx.get(inviteRef);
+      const x = invite.exists ? invite.data() : null;
+      if (!x || x.active !== true || (x.linkedUid && x.linkedUid !== req.user.uid)) return { admin: false };
+      if (req.user.email_verified !== true) return { admin: false, needsVerification: true };
+      const old = await tx.get(adminRef);
+      const time = new Date().toISOString();
+      tx.set(inviteRef, { linkedUid: req.user.uid, linkedAt: x.linkedAt || time, updatedAt: time }, { merge: true });
+      tx.set(adminRef, { uid: req.user.uid, email, active: true, source: "adminInvite", createdAt: old.exists ? (old.data().createdAt || time) : time, updatedAt: time }, { merge: true });
+      return { admin: true };
+    });
+    return res.json(result);
+  } catch (e) {
+    console.error("Claim Admin invitation error:", e.message);
+    return res.status(500).json({ error: "Could not check the Admin invitation." });
+  }
+});
+
+// ===============================
+// ACCOUNT CREATION HISTORY (one record per account, document id = UID)
+// ===============================
+const isoTime = value => { const d = new Date(value || ""); return Number.isNaN(d.getTime()) ? "" : d.toISOString(); };
+
+app.post("/api/account-history/record", requireUser, async (req, res) => {
+  try {
+    const account = await admin.auth().getUser(req.user.uid);
+    const name = cleanText(req.body?.name, 80) || cleanText(account.displayName || "", 80);
+    const phone = cleanText(req.body?.phone, 15) || cleanText(account.phoneNumber || "", 15);
+    const ref = db.collection("accountCreationHistory").doc(req.user.uid);
+    await db.runTransaction(async tx => {
+      const old = await tx.get(ref);
+      if (!old.exists) {
+        // The date comes from Firebase Authentication, not from the browser.
+        tx.set(ref, { uid: req.user.uid, name, phone, email: String(account.email || "").toLowerCase(), createdAt: isoTime(account.metadata?.creationTime) });
+        return;
+      }
+      const fill = {};
+      if (!old.data().name && name) fill.name = name;
+      if (!old.data().phone && phone) fill.phone = phone;
+      if (Object.keys(fill).length) tx.set(ref, fill, { merge: true });
+    });
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error("Account history record error:", e.message);
+    return res.status(500).json({ error: "Could not save account history." });
+  }
+});
+
+app.get("/api/admin/account-history", requireUser, requireAdmin, async (_req, res) => {
+  try {
+    const [historySnap, ...sources] = await Promise.all(["accountCreationHistory", "customerRegistrations", "sisRegistrations", "employees"].map(c => db.collection(c).get()));
+    const records = new Map(historySnap.docs.map(d => [d.id, d.data()]));
+    const known = new Map();
+    sources.forEach(snap => snap.docs.forEach(d => {
+      const x = d.data(), k = known.get(d.id) || {};
+      known.set(d.id, { name: k.name || x.name || x.fullName || "", phone: k.phone || x.phone || "" });
+    }));
+    // Add existing accounts from Firebase Authentication and fill blanks from saved registrations.
+    const writes = [];
+    let pageToken;
+    do {
+      const page = await admin.auth().listUsers(1000, pageToken);
+      for (const u of page.users) {
+        const old = records.get(u.uid), k = known.get(u.uid) || {};
+        const name = old?.name || cleanText(u.displayName || k.name || "", 80);
+        const phone = old?.phone || cleanText(u.phoneNumber || k.phone || "", 15);
+        if (old && name === (old.name || "") && phone === (old.phone || "")) continue;
+        const record = old ? { ...old, name, phone } : { uid: u.uid, name, phone, email: String(u.email || "").toLowerCase(), createdAt: isoTime(u.metadata?.creationTime) };
+        records.set(u.uid, record);
+        writes.push([u.uid, record]);
+      }
+      pageToken = page.pageToken;
+    } while (pageToken);
+    for (let i = 0; i < writes.length; i += 400) {
+      const batch = db.batch();
+      writes.slice(i, i + 400).forEach(([id, record]) => batch.set(db.collection("accountCreationHistory").doc(id), record, { merge: true }));
+      await batch.commit();
+    }
+    const accounts = [...records.entries()].map(([uid, x]) => ({ uid, name: x.name || "", phone: x.phone || "", email: x.email || "", createdAt: x.createdAt || "" }))
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return res.json({ accounts });
+  } catch (e) {
+    console.error("Account history list error:", e.message);
+    return res.status(500).json({ error: "Could not load account history." });
   }
 });
 
