@@ -155,7 +155,7 @@ app.post("/api/admins", requireUser, requireAdmin, requirePrimaryAdmin, async (r
 });
 
 // ===============================
-// ADMIN BY EMAIL (only the Primary Admin can invite or revoke)
+// ADMIN BY EMAIL (any active Admin can invite or revoke; the Primary Admin is protected)
 // adminInvites and accountCreationHistory are written only by this server.
 // ===============================
 async function requirePrimaryAdmin(req, res, next) {
@@ -171,7 +171,7 @@ app.get("/api/admin-invites", requireUser, requireAdmin, async (req, res) => {
     const list = new Map();
     inviteSnap.docs.forEach(d => {
       const x = d.data();
-      list.set(d.id, { email: d.id, linkedUid: x.linkedUid || "", createdAt: x.createdAt || "", status: x.active !== true ? "Revoked" : x.linkedUid ? "Active" : "Invited" });
+      list.set(d.id, { email: d.id, linkedUid: x.linkedUid || "", createdAt: x.createdAt || "", addedBy: x.invitedByEmail || "", revokedBy: x.revokedByEmail || "", status: x.active !== true ? "Revoked" : x.linkedUid ? "Active" : "Invited" });
     });
     for (const d of adminSnap.docs) {
       const x = d.data();
@@ -180,17 +180,17 @@ app.get("/api/admin-invites", requireUser, requireAdmin, async (req, res) => {
       if (email === ADMIN_EMAIL) continue;
       const row = list.get(email);
       if (row && row.linkedUid === d.id) continue;
-      if (x.active === true) list.set("uid:" + d.id, { email, linkedUid: d.id, createdAt: x.createdAt || "", status: "Added directly" });
+      if (x.active === true) list.set("uid:" + d.id, { email, linkedUid: d.id, createdAt: x.createdAt || "", addedBy: x.createdByEmail || "", status: "Added directly" });
     }
     const admins = [...list.values()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
-    return res.json({ primaryEmail: ADMIN_EMAIL, canManage: String(req.user.email || "").toLowerCase() === ADMIN_EMAIL, admins });
+    return res.json({ primaryEmail: ADMIN_EMAIL, canManage: true, admins });
   } catch (e) {
     console.error("List admin invitations error:", e.message);
     return res.status(500).json({ error: "Could not load Admin invitations." });
   }
 });
 
-app.post("/api/admin-invites", requireUser, requireAdmin, requirePrimaryAdmin, async (req, res) => {
+app.post("/api/admin-invites", requireUser, requireAdmin, async (req, res) => {
   try {
     const email = cleanText(req.body?.email, 160).toLowerCase();
     if (!/^[^\s@\/]+@[^\s@\/]+\.[^\s@\/]+$/.test(email)) return res.status(400).json({ error: "Enter a valid email address." });
@@ -199,7 +199,7 @@ app.post("/api/admin-invites", requireUser, requireAdmin, requirePrimaryAdmin, a
     const old = await ref.get();
     if (old.exists && old.data().active === true) return res.status(409).json({ error: "This email is already invited." });
     const time = new Date().toISOString();
-    await ref.set({ email, active: true, linkedUid: "", createdAt: time, updatedAt: time, invitedByUid: req.user.uid });
+    await ref.set({ email, active: true, linkedUid: "", createdAt: time, updatedAt: time, invitedByUid: req.user.uid, invitedByEmail: String(req.user.email || "").toLowerCase() });
     return res.status(201).json({ ok: true });
   } catch (e) {
     console.error("Invite Admin error:", e.message);
@@ -207,13 +207,15 @@ app.post("/api/admin-invites", requireUser, requireAdmin, requirePrimaryAdmin, a
   }
 });
 
-app.post("/api/admin-invites/revoke", requireUser, requireAdmin, requirePrimaryAdmin, async (req, res) => {
+app.post("/api/admin-invites/revoke", requireUser, requireAdmin, async (req, res) => {
   try {
     const email = cleanText(req.body?.email, 160).toLowerCase();
     const uids = new Set();
     const givenUid = cleanText(req.body?.uid, 128);
     if (/^[A-Za-z0-9_-]+$/.test(givenUid)) uids.add(givenUid);
-    if (email === ADMIN_EMAIL || uids.has(req.user.uid)) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+    if (email === ADMIN_EMAIL) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+    const myEmail = String(req.user.email || "").toLowerCase();
+    if (uids.has(req.user.uid) || (email && email === myEmail)) return res.status(400).json({ error: "You cannot remove your own Admin access." });
     const inviteRef = /^[^\s@\/]+@[^\s@\/]+$/.test(email) ? db.collection("adminInvites").doc(email) : null;
     const invite = inviteRef ? await inviteRef.get() : null;
     if (invite?.exists && invite.data().linkedUid) uids.add(invite.data().linkedUid);
@@ -221,16 +223,20 @@ app.post("/api/admin-invites/revoke", requireUser, requireAdmin, requirePrimaryA
     // Never touch the Primary Admin, whatever was sent.
     for (const id of [...uids]) {
       let owner = "";
-      try { owner = String((await admin.auth().getUser(id)).email || "").toLowerCase(); } catch (_) {}
-      if (id === req.user.uid || owner === ADMIN_EMAIL) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+      // If the account cannot be checked, stop instead of guessing (this protects the Primary Admin).
+      try { owner = String((await admin.auth().getUser(id)).email || "").toLowerCase(); }
+      catch (e) { if (e.code !== "auth/user-not-found") throw e; }
+      const stored = String((await db.collection("admins").doc(id).get()).data()?.email || "").toLowerCase();
+      if (owner === ADMIN_EMAIL || stored === ADMIN_EMAIL) return res.status(400).json({ error: "The Primary Admin cannot be removed." });
+      if (id === req.user.uid) return res.status(400).json({ error: "You cannot remove your own Admin access." });
     }
     if (!invite?.exists && !uids.size) return res.status(404).json({ error: "Admin invitation not found." });
     const time = new Date().toISOString();
     const batch = db.batch();
-    if (invite?.exists) batch.set(inviteRef, { active: false, revokedAt: time, updatedAt: time }, { merge: true });
+    if (invite?.exists) batch.set(inviteRef, { active: false, revokedAt: time, revokedByEmail: myEmail, updatedAt: time }, { merge: true });
     for (const id of uids) {
       const ref = db.collection("admins").doc(id);
-      if ((await ref.get()).exists) batch.set(ref, { active: false, revokedAt: time, updatedAt: time }, { merge: true });
+      if ((await ref.get()).exists) batch.set(ref, { active: false, revokedAt: time, revokedByEmail: myEmail, updatedAt: time }, { merge: true });
     }
     await batch.commit();
     return res.json({ ok: true });
