@@ -109,76 +109,200 @@ async function requireAdmin(req, res, next) {
 
 // ===============================
 // MEESHO PRODUCT IMPORT PREVIEW
-// Best-effort public metadata only. No login, scraping bypass or protection evasion.
+// Public metadata and structured product data only.
+// Does not bypass login, CAPTCHA or access controls.
 // ===============================
-function decodeHtml(value) {
+function meeshoDecodeHtml(value) {
   return String(value || "")
-    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0))
-    .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16) || 0));
+    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/&#(\d+);/g, (_, n) => {
+      try { return String.fromCodePoint(Number(n)); } catch (_) { return ""; }
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, n) => {
+      try { return String.fromCodePoint(parseInt(n, 16)); } catch (_) { return ""; }
+    });
 }
-function metaValue(html, keys) {
+
+function meeshoMetaValue(html, keys) {
   for (const key of keys) {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const patterns = [
       new RegExp(`<meta\\b[^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*content\\s*=\\s*["']([^"']*)["'][^>]*>`, "i"),
       new RegExp(`<meta\\b[^>]*content\\s*=\\s*["']([^"']*)["'][^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*>`, "i")
     ];
-    for (const re of patterns) { const m = html.match(re); if (m) return decodeHtml(m[1]); }
+    for (const re of patterns) {
+      const match = html.match(re);
+      if (match) return meeshoDecodeHtml(match[1]);
+    }
   }
   return "";
 }
-function meeshoPriceFromHtml(html) {
-  const candidates = [
-    metaValue(html, ["product:price:amount", "og:price:amount", "twitter:label1"]),
-    (html.match(/"price"\s*:\s*"?([0-9]+(?:\.[0-9]{1,2})?)"?/i) || [])[1],
-    (html.match(/₹\s*([0-9,]+(?:\.[0-9]{1,2})?)/) || [])[1]
-  ];
-  for (const value of candidates) {
-    const n = Number(String(value || "").replace(/,/g, "").replace(/[^\d.]/g, ""));
-    if (Number.isFinite(n) && n > 0 && n <= 10000000) return n;
-  }
-  return null;
+
+function meeshoClean(value, max = 1000) {
+  return cleanText(
+    meeshoDecodeHtml(String(value || "").replace(/<[^>]*>/g, " "))
+      .replace(/\\u[0-9a-f]{4}/gi, " ")
+      .replace(/\s+/g, " "),
+    max
+  );
 }
+
+function meeshoNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 10000000) return value;
+  const match = String(value || "").replace(/,/g, "").match(/(?:₹\s*)?(\d+(?:\.\d{1,2})?)/);
+  if (!match) return null;
+  const number = Number(match[1]);
+  return Number.isFinite(number) && number > 0 && number <= 10000000 ? number : null;
+}
+
+function meeshoFindProductObjects(value, output = [], depth = 0) {
+  if (!value || typeof value !== "object" || depth > 12 || output.length > 30) return output;
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 100)) meeshoFindProductObjects(item, output, depth + 1);
+    return output;
+  }
+
+  const type = value["@type"];
+  if (type === "Product" || (Array.isArray(type) && type.includes("Product"))) output.push(value);
+  if (value.name && (value.price != null || value.description || value.images || value.image)) output.push(value);
+  if (value.product && typeof value.product === "object") output.push(value.product);
+
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "product" && child && typeof child === "object") continue;
+    if (child && typeof child === "object") meeshoFindProductObjects(child, output, depth + 1);
+  }
+  return output;
+}
+
+function meeshoExtractPageData(html) {
+  let name = meeshoClean(meeshoMetaValue(html, ["og:title", "twitter:title"]), 120)
+    .replace(/\s*[|–-]\s*Meesho.*$/i, "");
+  let description = meeshoClean(meeshoMetaValue(html, ["og:description", "description", "twitter:description"]), 1000);
+  let price = null;
+  let image = meeshoMetaValue(html, ["og:image", "twitter:image"]);
+  const products = [];
+
+  const jsonLdScripts = html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi);
+  for (const match of jsonLdScripts) {
+    try { products.push(...meeshoFindProductObjects(JSON.parse(match[1]))); } catch (_) {}
+  }
+
+  const nextData = html.match(/<script\b[^>]*id=["']__NEXT_DATA__["'][^>]*>([\s\S]*?)<\/script>/i);
+  if (nextData) {
+    try { products.push(...meeshoFindProductObjects(JSON.parse(nextData[1]))); } catch (_) {}
+  }
+
+  for (const product of products) {
+    const candidateName = meeshoClean(product.name || product.title, 120);
+    if (!name && candidateName) name = candidateName;
+    const candidateDescription = meeshoClean(product.description, 1000);
+    if (!description && candidateDescription) description = candidateDescription;
+
+    const offers = Array.isArray(product.offers) ? product.offers[0] : product.offers;
+    if (!price && offers) price = meeshoNumber(offers.price || offers.lowPrice);
+    if (!price && product.price != null) price = meeshoNumber(product.price);
+
+    if (!image && product.image) {
+      image = Array.isArray(product.image)
+        ? String(product.image[0] || "")
+        : typeof product.image === "object"
+          ? String(product.image.url || "")
+          : String(product.image);
+    }
+    if (!image && Array.isArray(product.images)) image = String(product.images[0] || "");
+  }
+
+  if (!price) {
+    const priceMatches = html.matchAll(/(?:"price"|"mrp"|"selling_price"|"product_price")\s*:\s*"?(\\d+(?:\\.\\d{1,2})?)"?/gi);
+    for (const match of priceMatches) {
+      const candidate = meeshoNumber(match[1]);
+      if (candidate && candidate < 1000000) { price = candidate; break; }
+    }
+  }
+
+  if (!price) price = meeshoNumber(meeshoMetaValue(html, ["product:price:amount", "og:price:amount"]));
+  return { name, description, price, image };
+}
+
 app.post("/api/products/import-preview", requireUser, requireAdmin, async (req, res) => {
   try {
     let target;
-    try { target = new URL(String(req.body?.url || "")); } catch (_) { return res.status(400).json({ error: "Enter a valid Meesho product link." }); }
+    try { target = new URL(String(req.body?.url || "")); }
+    catch (_) { return res.status(400).json({ error: "Enter a valid Meesho product link." }); }
+
     const allowedHost = host => ["meesho.com", "www.meesho.com"].includes(host.toLowerCase());
     if (target.protocol !== "https:" || !allowedHost(target.hostname) || target.username || target.password) {
       return res.status(400).json({ error: "Only an HTTPS Meesho product link is allowed." });
     }
+
+    const headers = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8",
+      "Cache-Control": "no-cache"
+    };
+
     let response;
     try {
-      response = await fetch(target.href, {
-        method: "GET", redirect: "manual", signal: AbortSignal.timeout(9000),
-        headers: { "User-Agent": "Mozilla/5.0 (compatible; SUDIPINDUSTRY-ProductPreview/1.0)", "Accept": "text/html,application/xhtml+xml" }
-      });
-      if ([301, 302, 303, 307, 308].includes(response.status)) {
-        const next = new URL(response.headers.get("location") || "", target);
-        if (next.protocol !== "https:" || !allowedHost(next.hostname)) return res.status(422).json({ extracted: false, message: "Meesho redirect could not be safely followed. Enter product details manually." });
-        response = await fetch(next.href, { redirect: "manual", signal: AbortSignal.timeout(9000), headers: { "User-Agent": "Mozilla/5.0 (compatible; SUDIPINDUSTRY-ProductPreview/1.0)", "Accept": "text/html,application/xhtml+xml" } });
+      for (let hop = 0; hop <= 4; hop++) {
+        response = await fetch(target.href, {
+          method: "GET", redirect: "manual",
+          signal: AbortSignal.timeout(12000), headers
+        });
+        if (![301, 302, 303, 307, 308].includes(response.status)) break;
+        const location = response.headers.get("location");
+        if (!location || hop === 4) {
+          return res.status(422).json({ extracted: false, message: "Meesho link redirect সম্পূর্ণ করা যায়নি।" });
+        }
+        const next = new URL(location, target);
+        if (next.protocol !== "https:" || !allowedHost(next.hostname) || next.username || next.password) {
+          return res.status(422).json({ extracted: false, message: "Meesho নিরাপদ redirect দেয়নি।" });
+        }
+        target = next;
       }
-    } catch (e) {
-      return res.status(422).json({ extracted: false, message: "Meesho তথ্য এখন পাওয়া যাচ্ছে না। Product name, price ও ছবি হাতে দিন।" });
+    } catch (_) {
+      return res.status(422).json({ extracted: false, message: "Meesho থেকে তথ্য আনা যাচ্ছে না। পরে আবার চেষ্টা করুন।" });
     }
-    if (!response.ok || !String(response.headers.get("content-type") || "").includes("text/html")) {
-      return res.status(422).json({ extracted: false, message: "Meesho product details পাওয়া যায়নি। হাতে পূরণ করুন।" });
+
+    if (!response || !response.ok || !String(response.headers.get("content-type") || "").toLowerCase().includes("text/html")) {
+      return res.status(422).json({ extracted: false, message: "Meesho product page পাওয়া যায়নি।" });
     }
-    const reader = response.body.getReader(), chunks = []; let total = 0;
+    if (!response.body || typeof response.body.getReader !== "function") {
+      return res.status(422).json({ extracted: false, message: "এই সার্ভার response পড়তে পারছে না।" });
+    }
+
+    const reader = response.body.getReader(), chunks = [];
+    let total = 0;
     while (true) {
-      const { done, value } = await reader.read(); if (done) break;
-      total += value.byteLength; if (total > 1800000) { await reader.cancel(); return res.status(422).json({ extracted: false, message: "Product page খুব বড়। তথ্য হাতে পূরণ করুন।" }); }
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > 2500000) {
+        await reader.cancel();
+        return res.status(422).json({ extracted: false, message: "Meesho page অতিরিক্ত বড়।" });
+      }
       chunks.push(Buffer.from(value));
     }
+
     const html = Buffer.concat(chunks).toString("utf8");
-    const name = cleanText(decodeHtml(metaValue(html, ["og:title", "twitter:title"])).replace(/\s*[|–-]\s*Meesho.*$/i, ""), 120);
-    const description = cleanText(metaValue(html, ["og:description", "description", "twitter:description"]), 1000);
-    const price = meeshoPriceFromHtml(html);
-    return res.json({ extracted: !!(name || price || description), name, description, price, message: name || price || description ? "Available product details extracted. Please verify before publishing." : "Meesho page did not expose public product details. Enter them manually." });
+    if (/sec-if-cpt-container|access denied/i.test(html.slice(0, 12000)) && html.length < 12000) {
+      return res.status(422).json({ extracted: false, message: "Meesho automated request গ্রহণ করছে না। পরে চেষ্টা করুন।" });
+    }
+
+    const data = meeshoExtractPageData(html);
+    const extracted = !!(data.name || data.price || data.description);
+    return res.json({
+      extracted, name: data.name, description: data.description,
+      price: data.price, image: data.image,
+      message: extracted
+        ? "Product তথ্য পাওয়া গেছে। Publish করার আগে যাচাই করুন।"
+        : "Meesho page-এ public product data পাওয়া যায়নি।"
+    });
   } catch (e) {
     console.error("Meesho preview error:", e.message);
-    return res.status(500).json({ extracted: false, message: "Could not preview this product. Enter details manually." });
+    return res.status(500).json({ extracted: false, message: "Product preview তৈরি করা যায়নি।" });
   }
 });
 
