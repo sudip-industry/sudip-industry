@@ -1,3 +1,4 @@
+
 const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -170,7 +171,7 @@ app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
   try {
     const b = req.body || {};
     const fullName = cleanText(b.fullName, 100);
-    const role = cleanText(b.role, 20);
+    const role = cleanText(b.role, 40);
     const dob = cleanText(b.dob, 10);
     const aadhaar = cleanText(b.aadhaar, 12);
     const pan = cleanText(b.pan, 10).toUpperCase();
@@ -215,7 +216,7 @@ app.get("/api/members", requireUser, requireAdmin, async (_req, res) => {
         if (p.exists) { const v = p.data(); aadhaarMasked = maskAadhaar(decryptMemberValue(v.aadhaar)); panMasked = v.pan ? maskPan(decryptMemberValue(v.pan)) : "Not provided"; }
       } catch (e) { console.error("Private member data mask failed:", e.message); }
       const publicRow = memberPublicData(x);
-      delete publicRow.photo; // photos are fetched only when an approved card is requested
+      delete publicRow.photo;
       return { ...publicRow, aadhaarMasked, panMasked };
     }));
     const lastAssigned = counterSnap.exists ? Number(counterSnap.data().lastAssigned || 100000) : 100000;
@@ -417,7 +418,6 @@ app.get("/api/care/me", requireUser, careRoute(async (req, res) => {
 }));
 
 app.get("/api/care/admin", requireUser, requireAdmin, careRoute(async (_req, res) => {
-  // Remove call recordings older than the retention period.
   const old = await db.collection("callRecordings").where("uploadedAtMs", "<", Date.now() - REC_DAYS * 86400000).limit(20).get();
   for (const d of old.docs) {
     const chunks = await d.ref.collection("chunks").get();
@@ -511,7 +511,6 @@ app.post("/api/care/tasks/:id/result", requireUser, requireCare(async (req, res,
   const status = await db.runTransaction(async tx => {
     const task = await ownTask(tx, ref, me);
     if (outcome !== "Call Not Received" && !task.hasRecording) throw careFail(400, "Upload the call recording first.");
-    // Only a trusted executive's Confirmed result is applied without Admin verification.
     const direct = me.trusted && outcome === "Customer Confirmed";
     const apply = direct ? await prepareOrderChange(tx, task, outcome, req.user.uid) : () => {};
     apply();
@@ -580,7 +579,6 @@ app.get("/", (_req, res) => {
   res.sendFile(INDEX_FILE);
 });
 app.get("/index.html", (_req, res) => res.sendFile(INDEX_FILE));
-// Staff Working Panel: same page, shown in panel mode by the browser.
 app.get("/panel", (req, res) => {
   if (req.path.endsWith("/")) return res.redirect(301, "/panel");
   res.sendFile(INDEX_FILE);
