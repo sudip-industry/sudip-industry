@@ -1,3 +1,4 @@
+
 const express = require("express");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -112,140 +113,315 @@ async function requireAdmin(req, res, next) {
 // ===============================
 function decodeHtml(value) {
   return String(value || "")
-    .replace(/&amp;/gi, "&").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'")
-    .replace(/&lt;/gi, "<").replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
     .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n) || 0))
     .replace(/&#x([0-9a-f]+);/gi, (_, n) => String.fromCodePoint(parseInt(n, 16) || 0));
 }
+
+function cleanProductText(value, max = 1200) {
+  if (typeof value !== "string") return "";
+  return decodeHtml(value.replace(/<[^>]*>/g, " "))
+    .replace(/\\u0026/g, "&")
+    .replace(/\\u003c/gi, "<")
+    .replace(/\\u003e/gi, ">")
+    .replace(/\\n/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
 function metaValue(html, keys) {
   for (const key of keys) {
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const patterns = [
-      new RegExp(`<meta\\b[^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*content\\s*=\\s*["']([^"']*)["'][^>]*>`, "i"),
-      new RegExp(`<meta\\b[^>]*content\\s*=\\s*["']([^"']*)["'][^>]*(?:property|name)\\s*=\\s*["']${escaped}["'][^>]*>`, "i")
-    ];
-    for (const re of patterns) {
-      const m = html.match(re);
-      if (m) return decodeHtml(m[1]);
+    const tags = html.match(/<meta\b[^>]*>/gi) || [];
+
+    for (const tag of tags) {
+      const keyMatch = tag.match(/(?:property|name|itemprop)\s*=\s*["']([^"']+)["']/i);
+      const contentMatch = tag.match(/content\s*=\s*["']([^"']*)["']/i);
+
+      if (
+        keyMatch &&
+        contentMatch &&
+        keyMatch[1].toLowerCase() === key.toLowerCase()
+      ) {
+        return cleanProductText(contentMatch[1], 3000);
+      }
     }
   }
   return "";
 }
-function meeshoExtractValue(html, keys) {
-  for (const key of keys) {
-    const re = new RegExp('"' + key + '"\\s*:\\s*"([^"]{1,500})"', "i");
-    const match = html.match(re);
-    if (match) return decodeHtml(match[1]);
+
+function extractJsonLdProduct(html) {
+  const scripts = html.match(/<script[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/gi) || [];
+
+  for (const script of scripts) {
+    try {
+      const raw = script
+        .replace(/^<script[^>]*>/i, "")
+        .replace(/<\/script>$/i, "")
+        .trim();
+
+      const parsed = JSON.parse(raw);
+      const entries = Array.isArray(parsed) ? parsed : [parsed];
+
+      for (const entry of entries) {
+        if (entry && entry["@type"] === "Product") return entry;
+
+        if (Array.isArray(entry?.["@graph"])) {
+          const found = entry["@graph"].find(item =>
+            item && (item["@type"] === "Product" ||
+              (Array.isArray(item["@type"]) && item["@type"].includes("Product")))
+          );
+          if (found) return found;
+        }
+      }
+    } catch (_) {}
   }
+
+  return {};
+}
+
+function extractEmbeddedProduct(html, keys) {
+  for (const key of keys) {
+    const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const patterns = [
+      new RegExp('"' + escaped + '"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,2000})"', "i"),
+      new RegExp('"' + escaped + '"\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)', "i")
+    ];
+
+    for (const re of patterns) {
+      const match = html.match(re);
+      if (match) {
+        let value = match[1];
+        try {
+          value = JSON.parse('"' + value + '"');
+        } catch (_) {}
+        return cleanProductText(String(value), 2000);
+      }
+    }
+  }
+
   return "";
 }
-function meeshoPriceFromHtml(html) {
+
+function meeshoPriceFromHtml(html, product = {}) {
+  const offer = Array.isArray(product.offers) ? product.offers[0] : product.offers;
+
   const candidates = [
+    offer?.price,
+    offer?.lowPrice,
+    product.price,
     metaValue(html, ["product:price:amount", "og:price:amount"]),
-    (html.match(/["'](?:price|selling_price|product_price|final_price)["']\s*:\s*["']?([0-9]+(?:\.[0-9]{1,2})?)/i) || [])[1],
-    (html.match(/₹\s*([0-9,]+(?:\.[0-9]{1,2})?)/) || [])[1]
+    extractEmbeddedProduct(html, ["selling_price", "sellingPrice", "product_price", "productPrice", "final_price", "finalPrice", "price"])
   ];
+
   for (const value of candidates) {
     const n = Number(String(value || "").replace(/,/g, "").replace(/[^\d.]/g, ""));
     if (Number.isFinite(n) && n > 0 && n <= 10000000) return n;
   }
+
+  const rupeeMatch = html.match(/₹\s*([0-9,]+(?:\.[0-9]{1,2})?)/);
+  if (rupeeMatch) {
+    const n = Number(rupeeMatch[1].replace(/,/g, ""));
+    if (Number.isFinite(n) && n > 0 && n <= 10000000) return n;
+  }
+
   return null;
 }
-async function fetchMeeshoPage(startUrl) {
-  const allowedHost = host => /(^|\.)meesho\.com$/i.test(host);
-  let current = new URL(startUrl);
-  const headers = {
-    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "en-IN,en;q=0.9,hi;q=0.8",
-    "Cache-Control": "no-cache"
+
+function extractMeeshoProduct(html) {
+  const jsonProduct = extractJsonLdProduct(html);
+
+  const title =
+    metaValue(html, ["og:title", "twitter:title"]) ||
+    cleanProductText(jsonProduct.name, 300) ||
+    extractEmbeddedProduct(html, ["productName", "product_name", "name", "title"]) ||
+    cleanProductText((html.match(/<h1[^>]*>([\s\S]*?)<\/h1>/i) || [])[1] || "", 300) ||
+    cleanProductText((html.match(/<title[^>]*>([\s\S]*?)<\/title>/i) || [])[1] || "", 300);
+
+  const name = cleanProductText(
+    title.replace(/\s*[|–-]\s*Meesho.*$/i, ""),
+    160
+  );
+
+  const description =
+    metaValue(html, ["og:description", "description", "twitter:description"]) ||
+    cleanProductText(jsonProduct.description, 1200) ||
+    extractEmbeddedProduct(html, ["productDescription", "product_description", "description"]);
+
+  const price = meeshoPriceFromHtml(html, jsonProduct);
+
+  let image =
+    metaValue(html, ["og:image", "twitter:image"]) ||
+    (Array.isArray(jsonProduct.image) ? jsonProduct.image[0] : jsonProduct.image) ||
+    extractEmbeddedProduct(html, ["image", "imageUrl", "image_url"]);
+
+  image = String(image || "").trim();
+
+  if (image.startsWith("//")) image = "https:" + image;
+  if (image && !/^https:\/\//i.test(image)) image = "";
+
+  const extracted = !!(name || description || price || image);
+
+  return {
+    extracted,
+    name,
+    description: cleanProductText(description, 1200),
+    price,
+    image
   };
-  for (let hop = 0; hop <= 6; hop++) {
-    if (current.protocol !== "https:" || !allowedHost(current.hostname) || current.username || current.password) {
+}
+
+async function fetchMeeshoPage(startUrl) {
+  let current = new URL(startUrl);
+
+  const headers = {
+    "User-Agent": "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-IN,en-US;q=0.9,en;q=0.8",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Referer": "https://www.meesho.com/"
+  };
+
+  for (let hop = 0; hop <= 8; hop++) {
+    if (
+      current.protocol !== "https:" ||
+      !/(^|\.)meesho\.com$/i.test(current.hostname) ||
+      current.username ||
+      current.password
+    ) {
       throw new Error("Unsafe Meesho redirect destination");
     }
+
     const response = await fetch(current.href, {
       method: "GET",
       redirect: "manual",
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(20000),
       headers
     });
+
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       const location = response.headers.get("location");
-      if (!location || hop === 6) throw new Error("Too many or invalid Meesho redirects");
+
+      if (!location || hop === 8) {
+        throw new Error("Too many Meesho redirects");
+      }
+
       current = new URL(location, current);
       continue;
     }
-    return response;
+
+    return { response, finalUrl: current.href };
   }
+
   throw new Error("Meesho redirect limit reached");
 }
+
 app.post("/api/products/import-preview", requireUser, requireAdmin, async (req, res) => {
   try {
     let target;
+
     try {
-      target = new URL(String(req.body?.url || ""));
+      target = new URL(String(req.body?.url || "").trim());
     } catch (_) {
-      return res.status(400).json({ error: "Enter a valid Meesho product link." });
-    }
-    if (target.protocol !== "https:" || !/(^|\.)meesho\.com$/i.test(target.hostname) || target.username || target.password) {
-      return res.status(400).json({ error: "Only an HTTPS Meesho product link is allowed." });
-    }
-
-    let response;
-    try {
-      response = await fetchMeeshoPage(target.href);
-    } catch (e) {
-      console.warn("Meesho fetch failed:", e.message);
-      return res.status(422).json({
+      return res.status(400).json({
         extracted: false,
-        message: "Meesho পেজ সার্ভার থেকে খোলা যাচ্ছে না। লিংকটি ব্রাউজারে খুলে তথ্য হাতে দিন।"
+        message: "সঠিক Meesho Product Link দিন।"
       });
     }
+
+    if (
+      target.protocol !== "https:" ||
+      !/(^|\.)meesho\.com$/i.test(target.hostname) ||
+      target.username ||
+      target.password
+    ) {
+      return res.status(400).json({
+        extracted: false,
+        message: "শুধুমাত্র HTTPS Meesho Product Link গ্রহণযোগ্য।"
+      });
+    }
+
+    const { response, finalUrl } = await fetchMeeshoPage(target.href);
+
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-    if (!response.ok || !(contentType.includes("text/html") || contentType.includes("application/xhtml+xml"))) {
+
+    if (!response.ok) {
+      console.warn("Meesho HTTP status:", response.status);
       return res.status(422).json({
         extracted: false,
-        message: "Meesho product page পাওয়া যায়নি। লিংকটি পরীক্ষা করে হাতে পূরণ করুন।"
+        message: "Meesho Product Page সার্ভার থেকে পাওয়া যায়নি। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
       });
     }
 
-    const reader = response.body.getReader(), chunks = [];
+    if (
+      !contentType.includes("text/html") &&
+      !contentType.includes("application/xhtml+xml")
+    ) {
+      return res.status(422).json({
+        extracted: false,
+        message: "Meesho থেকে HTML Product Page পাওয়া যায়নি।"
+      });
+    }
+
+    if (!response.body) {
+      return res.status(422).json({
+        extracted: false,
+        message: "Meesho Product Page খালি পাওয়া গেছে।"
+      });
+    }
+
+    const reader = response.body.getReader();
+    const chunks = [];
     let total = 0;
+
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+
       total += value.byteLength;
-      if (total > 2500000) {
+
+      if (total > 4000000) {
         await reader.cancel();
-        return res.status(422).json({ extracted: false, message: "Product page খুব বড়। তথ্য হাতে পূরণ করুন।" });
+        return res.status(422).json({
+          extracted: false,
+          message: "Product Page খুব বড়। তথ্য হাতে পূরণ করুন।"
+        });
       }
+
       chunks.push(Buffer.from(value));
     }
+
     const html = Buffer.concat(chunks).toString("utf8");
-    const title = metaValue(html, ["og:title", "twitter:title"]) ||
-      meeshoExtractValue(html, ["name", "productName", "product_name", "title"]);
-    const name = cleanText(decodeHtml(title).replace(/\s*[|–-]\s*Meesho.*$/i, ""), 160);
-    const description = cleanText(
-      metaValue(html, ["og:description", "description", "twitter:description"]) ||
-      meeshoExtractValue(html, ["description", "productDescription"]), 1200
-    );
-    const price = meeshoPriceFromHtml(html);
-    const image = metaValue(html, ["og:image", "twitter:image"]);
-    const extracted = !!(name || price || description || image);
+    const product = extractMeeshoProduct(html);
+
+    if (!product.extracted) {
+      console.warn("Meesho page loaded but no product metadata found:", finalUrl);
+
+      return res.status(422).json({
+        extracted: false,
+        message: "Meesho পেজ পাওয়া গেছে, কিন্তু Product Details পাওয়া যায়নি। তথ্য হাতে পূরণ করুন।"
+      });
+    }
+
     return res.json({
-      extracted,
-      name,
-      description,
-      price,
-      image: image && /^https:\/\//i.test(image) ? image : "",
-      message: extracted
-        ? "Product details পাওয়া গেছে। প্রকাশের আগে যাচাই করুন।"
-        : "Meesho পেজে public product details পাওয়া যায়নি। হাতে পূরণ করুন।"
+      ...product,
+      source: "Meesho",
+      message: "Product Preview তৈরি হয়েছে। Upload করার আগে তথ্য যাচাই করুন।"
     });
+
   } catch (e) {
     console.error("Meesho preview error:", e.message);
-    return res.status(500).json({ extracted: false, message: "Could not preview this product. Enter details manually." });
+
+    return res.status(422).json({
+      extracted: false,
+      message: "Meesho Server থেকে Product Page খোলা যাচ্ছে না। কিছুক্ষণ পরে আবার চেষ্টা করুন।"
+    });
   }
 });
 
