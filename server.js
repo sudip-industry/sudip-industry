@@ -95,9 +95,7 @@ async function requireUser(req, res, next) {
 }
 async function requireAdmin(req, res, next) {
   try {
-    if (!req.user || String(req.user.email || "").toLowerCase() !== ADMIN_EMAIL) {
-      return res.status(403).json({ error: "Admin access required." });
-    }
+    if (!req.user || !req.user.uid) return res.status(403).json({ error: "Admin access required." });
     const snap = await db.collection("admins").doc(req.user.uid).get();
     if (!snap.exists || snap.data()?.active !== true) return res.status(403).json({ error: "Admin access is not active." });
     next();
@@ -106,6 +104,96 @@ async function requireAdmin(req, res, next) {
     return res.status(403).json({ error: "Could not verify Admin access." });
   }
 }
+
+// ===============================
+// ADMIN ACCESS + CUSTOMER REGISTRATION
+// ===============================
+app.get("/api/admins", requireUser, requireAdmin, async (_req, res) => {
+  try {
+    const snap = await db.collection("admins").get();
+    const admins = snap.docs.map(d => ({
+      uid: d.id,
+      email: cleanText(d.data().email, 254),
+      active: d.data().active === true,
+      createdAt: d.data().createdAt || null
+    }));
+    return res.json({ admins });
+  } catch (e) {
+    console.error("List admins error:", e.message);
+    return res.status(500).json({ error: "Could not load Admin accounts." });
+  }
+});
+
+app.post("/api/admins", requireUser, requireAdmin, async (req, res) => {
+  try {
+    const email = cleanText(req.body?.email, 254).toLowerCase();
+    if (!/^[a-z0-9._%+-]+@gmail\.com$/i.test(email)) {
+      return res.status(400).json({ error: "Enter a valid Gmail address." });
+    }
+    let account;
+    try {
+      account = await admin.auth().getUserByEmail(email);
+    } catch (_) {
+      return res.status(404).json({ error: "This Gmail account must sign in to the website once before it can be added as Admin." });
+    }
+    const ref = db.collection("admins").doc(account.uid);
+    const old = await ref.get();
+    await ref.set({
+      uid: account.uid,
+      email,
+      active: true,
+      createdAt: old.exists ? (old.data().createdAt || new Date().toISOString()) : new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      createdByUid: req.user.uid,
+      createdByEmail: cleanText(req.user.email || "", 254).toLowerCase()
+    }, { merge: true });
+    return res.status(201).json({ ok: true, email, message: "Admin access granted." });
+  } catch (e) {
+    console.error("Add Admin error:", e.message);
+    return res.status(500).json({ error: "Could not add this Admin." });
+  }
+});
+
+app.post("/api/customer-registration", requireUser, async (req, res) => {
+  try {
+    const name = cleanText(req.body?.name, 80);
+    const phone = cleanText(req.body?.phone, 10);
+    if (name.length < 2 || !validPhone(phone)) {
+      return res.status(400).json({ error: "Enter your name and a valid 10-digit Indian mobile number." });
+    }
+    const ref = db.collection("customerRegistrations").doc(req.user.uid);
+    const old = await ref.get();
+    const createdAt = old.exists
+      ? (old.data().createdAt || new Date().toISOString())
+      : (req.user.auth_time ? new Date(req.user.auth_time * 1000).toISOString() : new Date().toISOString());
+    await ref.set({
+      uid: req.user.uid,
+      email: cleanText(req.user.email || "", 254).toLowerCase(),
+      name,
+      phone,
+      createdAt,
+      updatedAt: new Date().toISOString()
+    }, { merge: true });
+    return res.json({ ok: true, name, phone, createdAt });
+  } catch (e) {
+    console.error("Customer registration error:", e.message);
+    return res.status(500).json({ error: "Could not save customer details." });
+  }
+});
+
+app.get("/api/admin/customer-registrations", requireUser, requireAdmin, async (_req, res) => {
+  try {
+    const snap = await db.collection("customerRegistrations").orderBy("createdAt", "desc").limit(2000).get();
+    const customers = snap.docs.map(d => {
+      const x = d.data();
+      return { uid: d.id, name: cleanText(x.name, 80), phone: cleanText(x.phone, 10), email: cleanText(x.email, 254), createdAt: x.createdAt || null };
+    });
+    return res.json({ customers });
+  } catch (e) {
+    console.error("List customer registrations error:", e.message);
+    return res.status(500).json({ error: "Could not load customer registrations." });
+  }
+});
 
 // ===============================
 // MEESHO PRODUCT IMPORT PREVIEW
