@@ -1115,6 +1115,16 @@ app.post("/api/payments/verify", requireUser, async (req, res) => {
   }
 });
 
+// ===============================
+// SELLER PORTAL (seller.js + seller.html)
+// A problem here must never stop the shop server.
+// ===============================
+try {
+  require("./seller")(app, { express, db, crypto, requireUser, requireAdmin });
+} catch (e) {
+  console.error("Seller portal not started:", e.message);
+}
+
 app.listen(PORT, "0.0.0.0", () => {
   console.log("SUDIP INDUSTRY server listening on port", PORT);
   console.log("Website URL:", SITE_URL);
