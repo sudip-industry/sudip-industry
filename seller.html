@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SUDIP INDUSTRY Seller Portal</title>
+<style>
+:root{--bg:#f4f6fb;--card:#fff;--tx:#14192b;--mut:#5b647a;--bd:#d9deea;--a:#1f3a8a;--ok:#15803d;--er:#b91c1c}
+@media(prefers-color-scheme:dark){:root{--bg:#0d111c;--card:#171d2d;--tx:#eef1f8;--mut:#9aa4bd;--bd:#2b3449;--a:#4f6fd8;--ok:#4ade80;--er:#f87171}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font-family:system-ui,sans-serif;line-height:1.5}
+header{background:#101a3a;color:#fff;padding:12px 16px;display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+header b{font-size:18px}header small{display:block;opacity:.75}
+main{max-width:720px;margin:0 auto;padding:16px}
+.box{background:var(--card);border:1px solid var(--bd);border-radius:14px;padding:16px;margin-bottom:14px}
+h1{font-size:22px;margin:4px 0 12px}h2{font-size:18px;margin:0 0 8px}
+label{display:block;margin:12px 0 4px;font-weight:600;font-size:14px}
+input,select,textarea{width:100%;padding:11px;border:1px solid var(--bd);border-radius:10px;background:var(--bg);color:var(--tx);font:inherit}
+input[type=checkbox]{width:auto;margin-right:8px}
+button,.btn{background:var(--a);color:#fff;border:0;border-radius:10px;padding:11px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none;display:inline-block}
+button.g{background:transparent;color:var(--tx);border:1px solid var(--bd)}button.r{background:#b91c1c}header button{background:transparent;border:1px solid #6b78a8;padding:7px 12px}
+button:disabled{opacity:.5}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.mut{color:var(--mut);font-size:14px}.ok{color:var(--ok)}.er{color:var(--er)}
+.bar{height:8px;background:var(--bd);border-radius:9px;overflow:hidden}.bar i{display:block;height:100%;background:var(--a)}
+.pill{display:inline-block;border:1px solid var(--bd);border-radius:20px;padding:2px 10px;font-size:13px;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:8px}.grid div{border:1px solid var(--bd);border-radius:10px;padding:8px;text-align:center}
+#toast{position:fixed;left:16px;right:16px;bottom:16px;background:#111827;color:#fff;padding:12px;border-radius:10px;display:none;text-align:center;z-index:9}
+td{padding:3px 8px 3px 0;vertical-align:top;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<header><div><b>SUDIP INDUSTRY</b><small>Seller Portal</small></div><div id="top"></div></header>
+<main id="app"><p>Loading…</p></main>
+<div id="toast" role="status"></div>
+<script type="module">
+import{initializeApp}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import{getAuth,onAuthStateChanged,signInWithEmailAndPassword,createUserWithEmailAndPassword,sendEmailVerification,sendPasswordResetEmail,signInWithPopup,GoogleAuthProvider,signOut}from"https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+const auth=getAuth(initializeApp({apiKey:"AIzaSyC63VbzFeqTPgyMDweU5qsOxhLRN5xop6w",authDomain:"sudip-industry.firebaseapp.com",projectId:"sudip-industry",storageBucket:"sudip-industry.firebasestorage.app",messagingSenderId:"377224435101",appId:"1:377224435101:web:c5e152120dec1664070b74"}));
+const $=s=>document.querySelector(s),esc=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let lang='bn';try{lang=localStorage.getItem('sellerLang')||'bn'}catch(e){}
+const T=(bn,en)=>lang==='bn'?bn:en;
+let user=null,A=null,step=1,isAdmin=false,timer=null,pending={},saving=Promise.resolve(),mode='login';
+const toast=m=>{const t=$('#toast');t.textContent=m;t.style.display='block';clearTimeout(t._h);t._h=setTimeout(()=>t.style.display='none',4500)};
+async function api(path,method='GET',body){const r=await fetch(path,{method,headers:{Authorization:'Bearer '+await user.getIdToken(),...(body?{'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});const d=await r.json().catch(()=>({}));if(!r.ok){const e=new Error(d.error||'Request failed ('+r.status+')');e.problems=d.problems;throw e}return d}
+const STATUS={'Draft':'খসড়া','Submitted':'জমা হয়েছে','Under Review':'যাচাই চলছে','Documents Required':'আরও কাগজ লাগবে','Approved':'অনুমোদিত','Rejected':'বাতিল','Suspended':'স্থগিত','Pending':'যাচাই বাকি'};
+const st=s=>`<span class="pill">${esc(lang==='bn'?STATUS[s]||s:s)}</span>`;
+// [key, bn, en, type, options]
+const S=[
+['Account','অ্যাকাউন্ট',[['fullName','পুরো নাম','Full name'],['mobile','মোবাইল নম্বর','Mobile number','tel']]],
+['Personal','ব্যক্তিগত তথ্য',[['legalName','আইনি পুরো নাম (কাগজ অনুযায়ী)','Full legal name'],['dob','জন্মতারিখ (optional)','Date of birth (optional)','date'],['applicantType','আবেদনকারীর ধরন','Applicant type','select',['Individual','Sole Proprietorship','Partnership','LLP','Private Limited Company','Other legally recognized business type']],['pan','PAN নম্বর','PAN number','secret']],['panCard','idProof']],
+['Business','ব্যবসার তথ্য',[['businessName','ব্যবসার আইনি নাম','Business legal name'],['storeName','Store-এর নাম','Store name'],['businessType','ব্যবসার ধরন','Business type'],['businessCategory','ব্যবসার category','Business category'],['businessDescription','ব্যবসার বিবরণ','Business description','area'],['businessStart','শুরুর তারিখ (optional)','Start date (optional)','date'],['businessPhone','ব্যবসার ফোন','Business phone','tel'],['businessEmail','ব্যবসার email','Business email','email'],['businessAddress','ব্যবসার ঠিকানা','Business address','area'],['state','রাজ্য','State'],['district','জেলা','District'],['city','শহর / গ্রাম','City'],['pinCode','PIN code','PIN code','num']]],
+['GST & UDYAM','GST ও UDYAM',[['hasGstin','আপনার GSTIN আছে?','Do you have GSTIN?','select',['Yes','No']],['gstin','GSTIN','GSTIN','text',null,['hasGstin','Yes']],['gstEnrolment','GST Enrolment ID / UIN (থাকলে)','GST Enrolment ID / UIN (if any)','text',null,['hasGstin','No']],['hasUdyam','আপনার UDYAM Registration আছে?','Do you have UDYAM?','select',['Yes','No']],['udyam','UDYAM নম্বর (UDYAM-XX-00-0000000)','UDYAM number','text',null,['hasUdyam','Yes']]],['gstCert','udyamCert']],
+['Bank','ব্যাংক অ্যাকাউন্ট',[['accountHolder','অ্যাকাউন্টধারীর নাম','Account holder name'],['bankName','ব্যাংকের নাম','Bank name'],['account','অ্যাকাউন্ট নম্বর','Account number','secret'],['accountConfirm','অ্যাকাউন্ট নম্বর আবার','Confirm account number','secret'],['ifsc','IFSC code','IFSC code'],['branch','Branch','Branch name']],['bankProof']],
+['Pickup address','Pickup ঠিকানা',[['pickupAddress','Pickup ঠিকানা','Pickup address','area'],['pickupState','রাজ্য','State'],['pickupDistrict','জেলা','District'],['pickupCity','শহর / গ্রাম','City'],['pickupPin','PIN code','PIN code','num'],['contactPerson','যোগাযোগের ব্যক্তি','Contact person'],['contactPhone','তাঁর ফোন','Contact number','tel']]],
+['Products','Product-এর তথ্য',[['mainCategory','প্রধান category','Main category'],['otherCategories','অন্য category (optional)','Other categories (optional)'],['productTypes','কী ধরনের product','Product types'],['brands','Brand (থাকলে)','Brand names (if any)'],['productDescription','Product-এর বিবরণ','Product description','area'],['sourcing','কোথা থেকে সংগ্রহ করেন (প্রযোজ্য হলে)','Sourcing (if applicable)','area'],['licences','প্রযোজ্য licence-এর নম্বর (FSSAI, BIS ইত্যাদি)','Licence numbers if applicable','area']],['licence1','licence2','other']],
+['Delivery','Delivery',[['deliveryMethod','Delivery পদ্ধতি','Delivery method','select',['Own delivery','Courier company','India Post','Other']],['deliveryService','Delivery service-এর নাম (থাকলে)','Delivery service (if any)'],['servicePins','কোন কোন PIN code-এ delivery দেবেন','Serviceable PIN codes','area'],['deliveryTime','আনুমানিক কত দিন','Estimated delivery time'],['deliveryCharge','আপনার delivery charge ₹ (free হলে 0)','Your delivery charge ₹ (0 if free)','num'],['returnPickup','Return pickup করবেন?','Return pickup available?','select',['Yes','No']],['sellerContact','Customer যোগাযোগের তথ্য','Seller contact information']]],
+['Agreement','শর্ত ও জমা',[]]];
+const DOCS={panCard:['PAN card','PAN card'],idProof:['পরিচয়পত্র (Aadhaar দিলে প্রথম ৮ সংখ্যা ঢেকে দিন)','Identity proof (mask the first 8 Aadhaar digits)'],bankProof:['Cancelled cheque বা bank-এর প্রমাণ','Cancelled cheque or bank proof'],gstCert:['GST certificate','GST certificate'],udyamCert:['UDYAM certificate','UDYAM certificate'],licence1:['Licence ১ (প্রযোজ্য হলে)','Licence 1 (if applicable)'],licence2:['Licence ২ (প্রযোজ্য হলে)','Licence 2 (if applicable)'],other:['Admin চাওয়া অন্য কাগজ','Other document requested by Admin']};
+const RULES=[['Seller Terms','Seller সঠিক তথ্য দেবেন। Seller স্বাধীন তৃতীয় পক্ষ।'],['Marketplace Agreement','SUDIP INDUSTRY marketplace; product-এর আসল বিক্রেতা Seller।'],['Commission Policy','Commission-এর হার লিখিতভাবে জানানোর আগে কোনো commission কাটা হবে না।'],['Product Listing Policy','আসল ছবি, সঠিক দাম ও stock। প্রতিটি product Admin অনুমোদনের পর দেখাবে।'],['Shipping Label Policy','প্রতিটি parcel-এ SUDIP INDUSTRY shipping label লাগানো বাধ্যতামূলক।'],['Self-Delivery Policy','Packing, dispatch ও delivery-র দায়িত্ব Seller-এর। Delivery charge checkout-এর আগে জানাতে হবে।'],['Return and Refund Policy','ভুল, নষ্ট বা ত্রুটিপূর্ণ product-এর return ও refund আইন অনুযায়ী করতে হবে।'],['Customer Data Protection','Customer-এর তথ্য শুধু order পূরণে ব্যবহার করা যাবে।'],['Prohibited Products','আইনে নিষিদ্ধ, নকল বা অনুমতিহীন product বিক্রি করা যাবে না।']];
+
+function top(){const t=$('#top');t.innerHTML=`<button id="lg">${lang==='bn'?'English':'বাংলা'}</button> ${isAdmin?`<button id="ad">${location.hash==='#admin'?'My application':'Admin'}</button> `:''}${user?'<button id="out">Sign out</button>':''}`;
+$('#lg').onclick=async()=>{await flush();lang=lang==='bn'?'en':'bn';try{localStorage.setItem('sellerLang',lang)}catch(e){}render()};
+if($('#ad'))$('#ad').onclick=()=>{location.hash=location.hash==='#admin'?'':'admin'};if($('#out'))$('#out').onclick=async()=>{await flush();signOut(auth)}}
+
+function authView(){const c=mode==='create';$('#app').innerHTML=`<div class="box"><h1>${T('Seller হিসেবে আবেদন করুন','Apply as a seller')}</h1><p class="mut">${T('GSTIN বা UDYAM না থাকলেও আবেদন করা যায়। বিক্রির অনুমতি আইনি যোগ্যতা যাচাইয়ের পরে।','You can apply without GSTIN or UDYAM. Permission to sell depends on verified legal eligibility.')}</p>
+<form id="f"><label>Email</label><input name="email" type="email" required autocomplete="email"><label>Password</label><input name="pw" type="password" required minlength="8" autocomplete="${c?'new-password':'current-password'}">${c?`<label>${T('Password আবার','Confirm password')}</label><input name="pw2" type="password" required minlength="8" autocomplete="new-password">`:''}<div class="row"><button>${c?T('Account খুলুন','Create account'):T('Sign in','Sign in')}</button><button type="button" class="g" id="gg">Google</button></div></form>
+<div class="row"><button class="g" id="sw">${c?T('আমার account আছে','I have an account'):T('নতুন account','New account')}</button>${c?'':`<button class="g" id="fp">${T('Password ভুলে গেছি','Forgot password')}</button>`}</div></div>`;
+const fail=e=>toast(T('করা যায়নি: ','Failed: ')+(e.code||e.message));
+$('#f').onsubmit=async e=>{e.preventDefault();const d=new FormData(e.target),em=d.get('email').trim(),pw=d.get('pw');try{if(c){if(pw!==d.get('pw2'))return toast(T('দুটি password মিলছে না','Passwords do not match'));const r=await createUserWithEmailAndPassword(auth,em,pw);await sendEmailVerification(r.user);toast(T('যাচাইয়ের email পাঠানো হয়েছে','Verification email sent'))}else await signInWithEmailAndPassword(auth,em,pw)}catch(x){fail(x)}};
+$('#gg').onclick=()=>signInWithPopup(auth,new GoogleAuthProvider()).catch(fail);$('#sw').onclick=()=>{mode=c?'login':'create';authView()};
+if($('#fp'))$('#fp').onclick=()=>{const em=$('#f').email.value.trim();if(!em)return toast(T('আগে email লিখুন','Enter your email first'));sendPasswordResetEmail(auth,em).then(()=>toast(T('Email পাঠানো হয়েছে','Email sent'))).catch(fail)}}
+
+const editable=()=>['Draft','Documents Required','Rejected'].includes(A.status);
+function fieldHtml([k,bn,en,type='text',opts,when]){const d=A.data,v=type==='secret'?(pending[k]||''):(pending[k]??d[k]??''),hide=when&&(pending[when[0]]??d[when[0]])!==when[1];
+const id=`id="i_${k}" data-f="${k}"`;let c;
+if(type==='select')c=`<select ${id}><option value="">—</option>${opts.map(o=>`<option ${v===o?'selected':''}>${esc(o)}</option>`).join('')}</select>`;
+else if(type==='area')c=`<textarea ${id} rows="3">${esc(v)}</textarea>`;
+else{const saved=k==='pan'?A.panMasked:k==='account'?A.accountMasked:'';c=`<input ${id} type="${type==='num'||type==='secret'?'text':type}" ${type==='num'||k.startsWith('account')&&type==='secret'?'inputmode="numeric"':''} value="${esc(v)}" ${saved?`placeholder="${T('জমা আছে','Saved')}: ${saved}"`:''} autocomplete="off">`}
+return `<div data-w="${when?when.join(':'):''}" ${hide?'hidden':''}><label for="i_${k}">${esc(T(bn,en))}</label>${c}</div>`}
+function docHtml(k){const d=A.docs[k],need={gstCert:['hasGstin','Yes'],udyamCert:['hasUdyam','Yes']}[k],hide=need&&(pending[need[0]]??A.data[need[0]])!==need[1];
+return `<div data-w="${need?need.join(':'):''}" ${hide?'hidden':''}><label>${esc(T(...DOCS[k]))}</label>${d?`<div class="mut">${esc(d.name)} · ${st(d.status)} ${d.reason?`<span class="er">${esc(d.reason)}</span>`:''}</div>`:''}${editable()?`<input type="file" data-d="${k}" accept="image/jpeg,image/png,application/pdf"><div class="mut">JPG / PNG / PDF, ≤ 3 MB</div>`:''}</div>`}
+function wizard(){const s=S[step-1],last=step===S.length;
+$('#app').innerHTML=`<div class="box"><div class="mut">${T('ধাপ','Step')} ${step} / ${S.length} · ${st(A.status)} <span id="sv"></span></div><div class="bar"><i style="width:${step/S.length*100}%"></i></div>${A.message?`<p class="er"><b>Admin:</b> ${esc(A.message)}</p>`:''}</div>
+<div class="box"><h2>${esc(T(s[1],s[0]))}</h2>${step===1?`<p class="mut">Email: ${esc(user.email)} ${user.emailVerified?'<span class="ok">✓ '+T('যাচাই হয়েছে','verified')+'</span>':''}</p><p class="mut">${T('মোবাইল OTP যাচাই এখনো চালু হয়নি।','Mobile OTP verification is not enabled yet.')}</p>`:''}
+${step===4?`<p class="mut">${T('GSTIN না থাকলে: সাধারণত শুধু নিজের রাজ্যে, নির্দিষ্ট শর্তে ও turnover সীমার মধ্যে বিক্রি করা যায় এবং GST portal-এ enrolment লাগতে পারে। যোগ্যতা প্রমাণ না হওয়া পর্যন্ত আবেদন অপেক্ষায় থাকবে। UDYAM optional।','Without GSTIN, sales are generally limited to your own state, subject to conditions and turnover limits, and GST portal enrolment may be required. The application stays pending until eligibility is established. UDYAM is optional.')}</p>`:''}
+${s[2].map(fieldHtml).join('')}${(s[3]||[]).map(docHtml).join('')}${last?agreement():''}
+<div class="row">${step>1?`<button class="g" id="pv">${T('আগের','Back')}</button>`:''}${last?`<button id="sub">${T('আবেদন জমা দিন','Submit application')}</button>`:`<button id="nx">${T('পরের ধাপ','Next')}</button>`}</div><div id="errs"></div></div>`;
+document.querySelectorAll('[data-f]').forEach(el=>{el.oninput=el.onchange=()=>{pending[el.dataset.f]=el.value;document.querySelectorAll('[data-w]').forEach(w=>{if(!w.dataset.w)return;const[k,v]=w.dataset.w.split(':');w.hidden=(pending[k]??A.data[k])!==v});clearTimeout(timer);timer=setTimeout(flush,900)}});
+document.querySelectorAll('[data-d]').forEach(el=>el.onchange=()=>upload(el));
+const go=async n=>{await flush();if(pending.pan)toast(T('PAN নম্বর ঠিক নয়, জমা হয়নি','Invalid PAN, not saved'));else if(pending.account||pending.accountConfirm)toast(T('অ্যাকাউন্ট নম্বর দুটি মিলছে না, জমা হয়নি','Account numbers do not match, not saved'));step=n;render();scrollTo(0,0)};
+if($('#pv'))$('#pv').onclick=()=>go(step-1);if($('#nx'))$('#nx').onclick=()=>go(step+1);if($('#sub'))$('#sub').onclick=submit;
+if($('#vr'))$('#vr').onclick=()=>sendEmailVerification(user).then(()=>toast(T('Email পাঠানো হয়েছে','Email sent'))).catch(e=>toast(e.code||e.message));
+if($('#vc'))$('#vc').onclick=async()=>{await user.reload();await user.getIdToken(true);user=auth.currentUser;render();toast(user.emailVerified?'✓':T('এখনো যাচাই হয়নি','Not verified yet'))}}
+function agreement(){return `<p class="er">${T('নিচের শর্তগুলো খসড়া (draft 0.1), আইনজীবীর যাচাই বাকি।','These terms are a draft (0.1) pending legal review.')}</p>${RULES.map(r=>`<p><b>${r[0]}</b><br><span class="mut">${r[1]}</span></p>`).join('')}
+${user.emailVerified?'':`<div class="box"><p class="er">${T('জমা দেওয়ার আগে email যাচাই করুন।','Verify your email before submitting.')}</p><div class="row"><button class="g" id="vr">${T('যাচাই email পাঠান','Send verification email')}</button><button class="g" id="vc">${T('যাচাই করেছি','I have verified')}</button></div></div>`}
+<label><input type="checkbox" id="c1">${T('উপরের সব শর্ত ও policy মেনে নিচ্ছি','I accept all terms and policies above')}</label><label><input type="checkbox" id="c2">${T('Legal Compliance Declaration: আমার দেওয়া তথ্য ও কাগজ সত্য, এবং আমি প্রযোজ্য আইন মেনে বিক্রি করব','Legal declaration: my information and documents are true and I will follow applicable law')}</label>`}
+function flush(){clearTimeout(timer);saving=saving.then(async()=>{if(!A||!user||!editable()||!Object.keys(pending).length)return;const f={...pending},send={...f};
+if(send.pan&&!/^[A-Z]{5}[0-9]{4}[A-Z]$/i.test(send.pan.trim()))delete send.pan;
+if(!(send.account||send.accountConfirm)||!/^[0-9]{9,18}$/.test(f.account||'')||f.account!==f.accountConfirm){delete send.account;delete send.accountConfirm}
+if(!Object.keys(send).length)return;for(const k of ['pan','account','accountConfirm'])if(send[k])send[k]=send[k].trim();
+try{const r=await api('/api/seller/save','POST',{fields:send});A=r.application;for(const k in f)if(pending[k]===f[k]&&(!['pan','account','accountConfirm'].includes(k)||k in send))delete pending[k];const s=$('#sv');if(s)s.textContent='· '+T('জমা রাখা হয়েছে ✓','Saved ✓')}catch(e){toast(e.message)}});return saving}
+async function upload(el){const f=el.files[0],k=el.dataset.d;if(!f)return;if(f.size>3*1024*1024){el.value='';return toast(T('File 3 MB-র কম হতে হবে','File must be under 3 MB'))}el.disabled=true;toast(T('Upload হচ্ছে…','Uploading…'));
+try{await flush();const r=await fetch(`/api/seller/doc/${k}?name=${encodeURIComponent(f.name)}`,{method:'POST',headers:{Authorization:'Bearer '+await user.getIdToken(),'Content-Type':'application/octet-stream'},body:f});const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Upload failed');A=d.application;render();toast(T('Upload হয়েছে ✓','Uploaded ✓'))}catch(e){el.disabled=false;el.value='';toast(e.message)}}
+async function submit(){await flush();if(!$('#c1').checked||!$('#c2').checked)return toast(T('দুটি ঘরে টিক দিন','Tick both boxes'));
+if(pending.account||pending.accountConfirm)return toast(T('অ্যাকাউন্ট নম্বর দুটি মিলছে না বা ভুল','Account numbers are invalid or do not match'));
+try{await user.getIdToken(true);A=(await api('/api/seller/submit','POST',{accept:true,declare:true})).application;render();scrollTo(0,0);toast(T('আবেদন জমা হয়েছে ✓','Application submitted ✓'))}catch(e){toast(e.message);if(e.problems)$('#errs').innerHTML='<p class="er">'+e.problems.map(p=>{const s=S[p.step-1],f=s[2].find(x=>x[0]===p.field);return `${T('ধাপ','Step')} ${p.step}: ${esc(f?T(f[1],f[2]):DOCS[p.field]?T(...DOCS[p.field]):p.field)} — ${esc(p.text)}`}).join('<br>')+'</p>'}}
+function dashboard(){const d=A.data,e=A.eligibility,ap=A.status==='Approved';
+const row=(a,b)=>b?`<tr><td class="mut">${a}</td><td>${esc(b)}</td></tr>`:'';
+$('#app').innerHTML=`<div class="box"><h1>${esc(d.storeName||T('আমার আবেদন','My application'))}</h1>${st(A.status)}${A.sellerId?`<h2 style="margin-top:12px">Seller ID: ${esc(A.sellerId)}</h2>`:''}${A.message?`<p class="er"><b>Admin:</b> ${esc(A.message)}</p>`:''}
+<p class="mut">${ap?T('আপনার আবেদন অনুমোদিত।','Your application is approved.'):A.status==='Suspended'?T('আপনার account স্থগিত।','Your account is suspended.'):T('Admin যাচাই করছেন। অনুমোদনের আগে বিক্রি করা যাবে না।','Admin is verifying. You cannot sell before approval.')}</p>${e&&ap?`<p>${esc(e.type)} · ${T('বিক্রির এলাকা','Sales area')}: <b>${esc(e.scope)}</b>${e.scope!=='All India'?' ('+esc(e.state)+')':''}</p>`:''}</div>
+${A.status==='Suspended'?`<div class="box"><h2>${T('আপিল','Appeal')}</h2>${A.appeal?`<p>${esc(A.appeal.text)}</p><p class="mut">${T('পাঠানো হয়েছে','Sent')}</p>`:`<textarea id="at" rows="4" maxlength="800"></textarea><div class="row"><button id="as">${T('আপিল পাঠান','Send appeal')}</button></div>`}</div>`:''}
+<div class="box"><h2>${T('Profile ও ব্যবসা','Profile and business')}</h2><table>${row(T('নাম','Name'),d.fullName)}${row('Email',A.email)}${row(T('মোবাইল','Mobile'),d.mobile)}${row(T('ব্যবসা','Business'),d.businessName)}${row(T('ঠিকানা','Address'),[d.businessAddress,d.city,d.state,d.pinCode].filter(Boolean).join(', '))}${row('GSTIN',d.gstin&&d.hasGstin==='Yes'?d.gstin:'—')}${row('PAN',A.panMasked)}${row(T('ব্যাংক অ্যাকাউন্ট','Bank account'),A.accountMasked)}${row('Delivery charge',d.deliveryCharge!==undefined&&d.deliveryCharge!==''?'₹'+d.deliveryCharge:'')}</table></div>
+<div class="box"><h2>${T('কাগজপত্র','Documents')}</h2>${Object.keys(A.docs).map(k=>`<div>${esc(T(...DOCS[k]))} ${st(A.docs[k].status)}</div>`).join('')||'—'}</div>
+<div class="box"><h2>${T('Product, Order ও Payment','Products, orders and payments')}</h2><p class="mut">${T('এই অংশগুলো এখনো তৈরি হয়নি (পরের ধাপ)।','These sections are not built yet (next phase).')}</p></div>
+<div class="box"><h2>${T('কার্যকলাপ','Activity')}</h2>${[...A.history].reverse().map(h=>`<div class="mut">${esc(new Date(h.at).toLocaleString('en-IN'))} — ${esc(h.text)}</div>`).join('')}<p class="mut">${T('সাহায্য','Support')}: sudippramanick66@gmail.com</p></div>`;
+if($('#as'))$('#as').onclick=async()=>{try{A=(await api('/api/seller/appeal','POST',{text:$('#at').value})).application;render()}catch(x){toast(x.message)}}}
+
+// ---------- Admin ----------
+let list=[],filter='';
+async function adminList(){$('#app').innerHTML='<p>Loading…</p>';try{list=(await api('/api/seller/admin/list')).sellers;const count=s=>list.filter(x=>x.status===s).length;
+const shown=list.filter(x=>filter?x.status===filter:true).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt));
+$('#app').innerHTML=`<div class="box"><h1>Seller Admin</h1><div class="grid">${['','Submitted','Under Review','Documents Required','Approved','Rejected','Suspended','Draft'].map(s=>`<div data-s="${s}" style="cursor:pointer;${filter===s?'border-color:var(--a);border-width:2px':''}"><b>${s?count(s):list.length}</b><br><span class="mut">${s?esc(lang==='bn'?STATUS[s]:s):T('সব','All')}</span></div>`).join('')}</div></div>${shown.map(x=>`<div class="box"><b>${esc(x.store||x.name||x.email)}</b> ${st(x.status)} ${x.appeal?'<span class="er">Appeal</span>':''}<div class="mut">${esc(x.name)} · ${esc(x.email)} ${esc(x.sellerId)}</div><div class="row"><button data-o="${esc(x.id)}">${T('দেখুন','Open')}</button></div></div>`).join('')||'<p class="mut">—</p>'}`;
+document.querySelectorAll('[data-s]').forEach(e=>e.onclick=()=>{filter=e.dataset.s;adminList()});document.querySelectorAll('[data-o]').forEach(e=>e.onclick=()=>adminOne(e.dataset.o))}catch(e){$('#app').innerHTML=`<p class="er">${esc(e.message)}</p>`}}
+async function adminOne(id){try{const r=await api('/api/seller/admin/'+id),a=r.application,s=a.status,reviewing=['Submitted','Under Review'].includes(s);
+const labels={};S.forEach(x=>x[2].forEach(f=>labels[f[0]]=T(f[1],f[2])));
+const btn=(act,text,cls='')=>`<button class="${cls}" data-a="${act}">${text}</button>`;
+$('#app').innerHTML=`<div class="row" style="margin:0 0 12px"><button class="g" id="bk">← ${T('তালিকা','List')}</button></div><div class="box"><h1>${esc(a.data.storeName||a.email)}</h1>${st(s)} ${esc(a.sellerId)}${r.warnings.map(w=>`<p class="er">⚠ ${esc(w)}</p>`).join('')}${a.appeal?`<p class="er"><b>Appeal:</b> ${esc(a.appeal.text)}</p>`:''}${r.missing.length&&reviewing?`<p class="er">${T('অসম্পূর্ণ','Incomplete')}: ${r.missing.map(m=>esc(m.field)).join(', ')}</p>`:''}</div>
+<div class="box"><h2>${T('তথ্য','Details')}</h2><table><tr><td class="mut">Email</td><td>${esc(a.email)}</td></tr>${Object.entries(a.data).filter(([,v])=>v).map(([k,v])=>`<tr><td class="mut">${esc(labels[k]||k)}</td><td>${esc(v)}</td></tr>`).join('')}<tr><td class="mut">PAN</td><td id="pn">${esc(a.panMasked)}</td></tr><tr><td class="mut">Account</td><td id="ac">${esc(a.accountMasked)}</td></tr></table><div class="row"><button class="g" id="rv">${T('পুরো PAN ও account দেখুন','Show full PAN and account')}</button></div></div>
+<div class="box"><h2>${T('কাগজপত্র','Documents')}</h2>${Object.entries(a.docs).map(([k,d])=>`<div style="margin-bottom:14px"><b>${esc(T(...DOCS[k]))}</b> ${st(d.status)} <span class="er">${esc(d.reason)}</span><div class="row"><button class="g" data-v="${k}">${T('খুলুন','View')}</button>${reviewing?`<button data-ok="${k}">Approve</button><button class="r" data-no="${k}">Reject</button>`:''}</div><div id="v_${k}"></div></div>`).join('')||'—'}</div>
+<div class="box"><h2>${T('সিদ্ধান্ত','Decision')}</h2><label>${T('কারণ / note','Reason / note')}</label><textarea id="rs" rows="2" maxlength="500"></textarea>
+${reviewing?`<h2 style="margin-top:14px">${T('আইনি যোগ্যতা','Legal eligibility')}</h2><p class="mut">${a.data.hasGstin==='Yes'?T('GSTIN সরকারি GST portal-এ নিজে যাচাই করুন।','Verify the GSTIN yourself on the official GST portal.'):T('GSTIN নেই: enrolment ID, PAN, রাজ্যের সীমা ও turnover শর্ত যাচাই করুন। অনুমোদন শুধু নিজের রাজ্যে।','No GSTIN: verify enrolment ID, PAN, state restriction and turnover limits. Approval is own-state only.')}</p>${a.data.hasGstin==='Yes'?'<label>Sales area</label><select id="sc"><option>Own state only</option><option>All India</option></select>':''}<label>${T('কীভাবে যাচাই করলেন','How did you verify it?')}</label><textarea id="en" rows="2" maxlength="500"></textarea><label><input type="checkbox" id="ec">${T('বিক্রির যোগ্যতা যাচাই করেছি','I verified eligibility to sell')}</label>`:''}
+<div class="row">${s==='Submitted'?btn('review',T('যাচাই শুরু','Start review'),'g'):''}${reviewing?btn('approve','Approve')+btn('request',T('কাগজ চাই','Request documents'),'g')+btn('reject','Reject','r'):''}${['Approved','Rejected'].includes(s)?btn('recheck',T('আবার যাচাই','Recheck'),'g'):''}${['Submitted','Under Review','Documents Required','Approved'].includes(s)?btn('suspend','Suspend','r'):''}${s==='Suspended'?btn('reactivate','Reactivate'):''}${btn('note',T('Internal note রাখুন','Save internal note'),'g')}</div></div>
+<div class="box"><h2>Notes</h2>${r.notes.map(n=>`<div class="mut">${esc(new Date(n.at).toLocaleString('en-IN'))} — ${esc(n.text)}</div>`).join('')||'—'}<h2 style="margin-top:14px">Audit log</h2>${r.audit.map(l=>`<div class="mut">${esc(new Date(l.at).toLocaleString('en-IN'))} — ${esc(l.action)} ${esc(l.detail)} (${esc(l.byEmail)})</div>`).join('')||'—'}</div>`;
+$('#bk').onclick=adminList;
+$('#rv').onclick=async()=>{try{const x=await api(`/api/seller/admin/${id}/reveal`);$('#pn').textContent=x.pan;$('#ac').textContent=x.account}catch(e){toast(e.message)}};
+document.querySelectorAll('[data-v]').forEach(b=>b.onclick=async()=>{const k=b.dataset.v;try{const f=await fetch(`/api/seller/admin/${id}/doc/${k}`,{headers:{Authorization:'Bearer '+await user.getIdToken()}});if(!f.ok)throw new Error('Could not open');const blob=await f.blob(),u=URL.createObjectURL(blob);$('#v_'+k).innerHTML=(blob.type.startsWith('image/')?`<img src="${u}" alt="" style="max-width:100%;margin-top:8px">`:'')+`<p><a href="${u}" download="${esc(k)}.${blob.type.split('/')[1]}">Download</a></p>`}catch(e){toast(e.message)}});
+const decide=async(k,decision)=>{let reason='';if(decision==='reject'){reason=prompt(T('বাতিলের কারণ','Reason for rejection'));if(!reason)return}try{await api(`/api/seller/admin/${id}/doc/${k}`,'POST',{decision,reason});await adminOne(id)}catch(e){toast(e.message)}};
+document.querySelectorAll('[data-ok]').forEach(b=>b.onclick=()=>decide(b.dataset.ok,'approve'));document.querySelectorAll('[data-no]').forEach(b=>b.onclick=()=>decide(b.dataset.no,'reject'));
+document.querySelectorAll('[data-a]').forEach(b=>b.onclick=async()=>{const action=b.dataset.a;if(['reject','suspend'].includes(action)&&!confirm(action.toUpperCase()+'?'))return;try{await api(`/api/seller/admin/${id}/action`,'POST',{action,reason:$('#rs').value,eligibility:{confirmed:$('#ec')?.checked===true,note:$('#en')?.value||'',scope:$('#sc')?.value||''}});toast('✓');await adminOne(id)}catch(e){toast(e.message)}});
+}catch(e){toast(e.message)}}
+
+function render(){top();if(!user)return authView();if(location.hash==='#admin'&&isAdmin)return adminList();if(!A){$('#app').innerHTML='<p>Loading…</p>';return}editable()?wizard():dashboard()}
+addEventListener('hashchange',render);addEventListener('pagehide',()=>{flush()});
+onAuthStateChanged(auth,async u=>{user=u;A=null;pending={};isAdmin=false;step=1;render();if(!u)return;
+try{A=(await api('/api/seller/me')).application;render()}catch(e){$('#app').innerHTML=`<p class="er">${esc(e.message)}</p>`;return}
+try{await api('/api/seller/admin/list');isAdmin=true;render()}catch(e){}});
+</script>
+</body>
+</html>
