@@ -1,5 +1,5 @@
 // SUDIP INDUSTRY Seller Portal, phase 1: registration, documents, Admin verification, Seller ID.
-// All collections (sellers, sellerFiles, sellerCounters, sellerAudit) are server-only:
+// All collections (sellers, sellerInvites, sellerFiles, sellerCounters, sellerAudit) are server-only:
 // Firestore rules deny them to browsers by default.
 const fs = require("fs");
 const path = require("path");
@@ -78,7 +78,8 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
     status: s.status, email: s.email, sellerId: s.sellerId || "", data: s.data || {},
     panMasked: s.panLast4 ? "XXXXXX" + s.panLast4 : "", accountMasked: s.accountLast4 ? "XXXXXXXX" + s.accountLast4 : "",
     docs: Object.fromEntries(Object.entries(s.docs || {}).map(([k, d]) => [k, { name: d.name, size: d.size, status: d.status, reason: d.reason || "" }])),
-    message: s.message || "", history: s.history || [], eligibility: s.eligibility || null, agreement: s.agreement || null, appeal: s.appeal || null
+    message: s.message || "", history: s.history || [], eligibility: s.eligibility || null, agreement: s.agreement || null, appeal: s.appeal || null,
+    addedWithoutDocs: !!s.addedWithoutDocs
   });
   const audit = (req, sellerUid, action, detail = "") =>
     db.collection("sellerAudit").doc(Date.now() + "_" + crypto.randomBytes(6).toString("hex")).set({ sellerUid, action, detail: String(detail).slice(0, 500), by: req.user.uid, byEmail: String(req.user.email || ""), at: now() });
@@ -115,9 +116,73 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
     res.sendFile(page);
   });
 
+  const emailOk = v => /^[^\s@\/]+@[^\s@\/]+\.[^\s@\/]+$/.test(v);
+  const inviteRef = email => db.collection("sellerInvites").doc(email);
+  const usableInvite = (invite, uid, s) => invite && invite.active === true && (!invite.linkedUid || invite.linkedUid === uid) && !["Approved", "Suspended"].includes(s.status);
+
   app.get("/api/seller/me", ...seller, route(async (req, res) => {
-    const snap = await ref(req.user.uid).get();
-    res.json({ application: publicView(snap.exists ? snap.data() : blank(req)) });
+    const snap = await ref(req.user.uid).get(), s = snap.exists ? snap.data() : blank(req);
+    const email = String(req.user.email || "").toLowerCase();
+    const found = emailOk(email) ? await inviteRef(email).get() : null;
+    const invite = found?.exists && usableInvite(found.data(), req.user.uid, s) ? { needsVerification: !req.user.email_verified } : null;
+    res.json({ application: publicView(s), invite });
+  }));
+
+  // A seller added by an Admin accepts the agreement and is approved without uploading documents.
+  app.post("/api/seller/activate", ...seller, route(async (req, res) => {
+    if (!req.user.email_verified) throw fail(403, "Verify your email address first.");
+    if (req.body?.accept !== true || req.body?.declare !== true) throw fail(400, "Accept the agreement and the legal declaration.");
+    const email = String(req.user.email || "").toLowerCase();
+    if (!emailOk(email)) throw fail(403, "No seller invitation for this account.");
+    const out = await db.runTransaction(async tx => {
+      const found = await tx.get(inviteRef(email)), snap = await tx.get(ref(req.user.uid));
+      const s = snap.exists ? snap.data() : blank(req), invite = found.exists ? found.data() : null;
+      if (!usableInvite(invite, req.user.uid, s)) throw fail(403, "No seller invitation for this account.");
+      let sellerId = s.sellerId || "";
+      if (!sellerId) {
+        const counter = db.collection("sellerCounters").doc("main"), c = await tx.get(counter);
+        const n = (c.exists ? c.data().last : 0) + 1;
+        tx.set(counter, { last: n });
+        sellerId = "SUDIP-SELLER-" + String(n).padStart(6, "0");
+      }
+      const next = { ...s, email, status: "Approved", sellerId, message: "", addedWithoutDocs: true, updatedAt: now(),
+        eligibility: { type: "Added by Admin without documents", scope: invite.scope, state: s.data?.state || "", note: "Confirmed by " + invite.invitedByEmail, verifiedAt: invite.createdAt },
+        agreement: { version: AGREEMENT_VERSION, acceptedAt: now(), uid: req.user.uid },
+        history: addHistory(s, "Approved (added by Admin without documents)") };
+      tx.set(ref(req.user.uid), next);
+      tx.set(inviteRef(email), { ...invite, active: false, linkedUid: req.user.uid, usedAt: now() });
+      return next;
+    });
+    await audit(req, req.user.uid, "Activated Admin seller invitation", email);
+    res.json({ application: publicView(out) });
+  }));
+
+  app.get("/api/seller/invites", ...boss, route(async (_req, res) => {
+    const snap = await db.collection("sellerInvites").get();
+    res.json({ invites: snap.docs.map(d => d.data()).filter(x => x.active === true).map(x => ({ email: x.email, scope: x.scope, invitedByEmail: x.invitedByEmail, createdAt: x.createdAt })).sort((a, b) => b.createdAt.localeCompare(a.createdAt)) });
+  }));
+
+  app.post("/api/seller/invites", ...boss, route(async (req, res) => {
+    const email = clean(req.body?.email, 160).toLowerCase();
+    if (!emailOk(email)) throw fail(400, "Enter a valid email address.");
+    if (req.body?.confirmed !== true) throw fail(400, "Confirm that you verified this seller is eligible to sell.");
+    const existing = (await db.collection("sellers").where("email", "==", email).get()).docs.map(d => d.data());
+    if (existing.some(s => s.status === "Approved")) throw fail(409, "This email is already an approved seller.");
+    if (existing.some(s => s.status === "Suspended")) throw fail(409, "This seller is suspended. Use Reactivate instead.");
+    const old = await inviteRef(email).get();
+    if (old.exists && old.data().active === true) throw fail(409, "This email is already added and waiting.");
+    await inviteRef(email).set({ email, active: true, linkedUid: "", scope: req.body?.scope === "All India" ? "All India" : "Own state only", invitedByEmail: String(req.user.email || "").toLowerCase(), createdAt: now() });
+    await audit(req, email, "Added seller by email", email);
+    res.json({ ok: true });
+  }));
+
+  app.post("/api/seller/invites/cancel", ...boss, route(async (req, res) => {
+    const email = clean(req.body?.email, 160).toLowerCase();
+    const found = emailOk(email) ? await inviteRef(email).get() : null;
+    if (!found?.exists || found.data().active !== true) throw fail(404, "Invitation not found.");
+    await inviteRef(email).set({ ...found.data(), active: false, cancelledAt: now() });
+    await audit(req, email, "Cancelled seller invitation", email);
+    res.json({ ok: true });
   }));
 
   app.post("/api/seller/save", ...seller, route(async (req, res) => {
@@ -231,8 +296,9 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
     if (s.panHash && all.some(x => x.panHash === s.panHash)) warnings.push("Same PAN is used in another application.");
     if (s.data?.mobile && all.some(x => x.data?.mobile === s.data.mobile)) warnings.push("Same mobile number is used in another application.");
     if (s.gstinPanMatch === false) warnings.push("GSTIN does not match the PAN.");
+    if (s.addedWithoutDocs) warnings.push("Added by Admin without documents.");
     const log = await db.collection("sellerAudit").where("sellerUid", "==", id).get();
-    res.json({ application: publicView(s), notes: s.notes || [], warnings, missing: problems(s), audit: log.docs.map(d => d.data()).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50) });
+    res.json({ application: publicView(s), notes: s.notes || [], warnings, missing: s.addedWithoutDocs ? [] : problems(s), audit: log.docs.map(d => d.data()).sort((a, b) => b.at.localeCompare(a.at)).slice(0, 50) });
   }));
 
   app.get("/api/seller/admin/:id/reveal", ...boss, route(async (req, res) => {
@@ -287,22 +353,22 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
       if (!rules[action].includes(s.status)) throw fail(409, "Not possible while the application is " + s.status + ".");
       const u = {};
       if (action === "review" || action === "recheck") u.status = "Under Review";
-      if (action === "request") u.status = "Documents Required";
+      if (action === "request") Object.assign(u, { status: "Documents Required", addedWithoutDocs: false });
       if (action === "reject") u.status = "Rejected";
       if (action === "suspend") Object.assign(u, { status: "Suspended", previousStatus: s.status });
       if (action === "reactivate") Object.assign(u, { status: s.previousStatus || "Under Review", appeal: null });
       if (action === "approve") {
-        const list = problems(s);
-        if (list.length) throw fail(400, "The application is incomplete.");
-        const unchecked = Object.entries(s.docs).filter(([, d]) => d.status !== "Approved").map(([k]) => k);
+        const skip = s.addedWithoutDocs === true;
+        if (!skip && problems(s).length) throw fail(400, "The application is incomplete.");
+        const unchecked = skip ? [] : Object.entries(s.docs).filter(([, d]) => d.status !== "Approved").map(([k]) => k);
         if (unchecked.length) throw fail(400, "Approve these documents first: " + unchecked.join(", "));
         const e = req.body?.eligibility || {}, note = clean(e.note, 500), registered = s.data.hasGstin === "Yes";
         if (e.confirmed !== true || note.length < 5) throw fail(400, "Confirm legal eligibility and write how you verified it.");
-        if (!registered && !s.data.gstEnrolment) throw fail(400, "No GSTIN and no GST Enrolment ID/UIN: eligibility is not established. Keep it pending or request the details.");
+        if (!skip && !registered && !s.data.gstEnrolment) throw fail(400, "No GSTIN and no GST Enrolment ID/UIN: eligibility is not established. Keep it pending or request the details.");
         // Non-GST sellers are limited to their own state.
-        const scope = registered && e.scope === "All India" ? "All India" : "Own state only";
+        const scope = (registered || skip) && e.scope === "All India" ? "All India" : "Own state only";
         u.status = "Approved";
-        u.eligibility = { type: registered ? "GST Registered" : "Eligible Non-GST", scope, state: s.data.state, note, verifiedAt: now() };
+        u.eligibility = { type: skip ? "Added by Admin without documents" : registered ? "GST Registered" : "Eligible Non-GST", scope, state: s.data.state || "", note, verifiedAt: now() };
         if (!s.sellerId) {
           const counter = db.collection("sellerCounters").doc("main"), c = await tx.get(counter);
           const n = (c.exists ? c.data().last : 0) + 1;
