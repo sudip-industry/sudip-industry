@@ -1257,6 +1257,7 @@ for (const name of ["manifest.webmanifest", "icon-192.png", "icon-512.png", "ico
     res.sendFile(path.join(__dirname, name));
   });
 }
+app.use("/assets", express.static(path.join(__dirname, "assets")));
 app.get("/.well-known/assetlinks.json", (_req, res) => {
   const file = path.join(__dirname, "assetlinks.json");
   if (!fs.existsSync(file)) return res.status(404).json({ error: "assetlinks.json not added yet." });
