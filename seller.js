@@ -1,5 +1,5 @@
-// SUDIP INDUSTRY Seller Portal, phase 1: registration, documents, Admin verification, Seller ID.
-// All collections (sellers, sellerInvites, sellerFiles, sellerCounters, sellerAudit) are server-only:
+// SUDIP INDUSTRY Seller Portal: registration, documents, Admin verification, Seller ID, products.
+// All seller* collections (sellers, sellerProducts, sellerProductImages and the others) are server-only:
 // Firestore rules deny them to browsers by default.
 const fs = require("fs");
 const path = require("path");
@@ -382,6 +382,168 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
       return u.status;
     });
     await audit(req, id, "Action: " + action, reason);
+    if (action !== "note") await syncSellerProducts(id, status === "Approved");
     res.json({ ok: true, status });
+  }));
+
+  // ---------- Seller products (phase 2) ----------
+  // sellerProducts and sellerProductImages are server-only. Approved products are copied to the shop's products collection.
+  const DEFAULT_CATEGORIES = [["electronics", "Electronics"], ["fashion", "Fashion"], ["home", "Home & Kitchen"], ["beauty", "Beauty & Personal Care"], ["accessories", "Accessories"]];
+  const PRODUCT_MAX = 200;
+  const productRef = id => db.collection("sellerProducts").doc(id);
+  const imagesRef = id => db.collection("sellerProductImages").doc(id);
+  const shopRef = id => db.collection("products").doc(id);
+  const isImage = (v, max) => typeof v === "string" && v.length <= max && /^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(v);
+  async function categories() {
+    const snap = await db.collection("categories").get();
+    const list = snap.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => (a.order || 0) - (b.order || 0)).map(c => [c.id, String(c.name || c.id)]);
+    return list.length ? list : DEFAULT_CATEGORIES;
+  }
+  async function approvedSeller(uid) {
+    const snap = await ref(uid).get();
+    if (!snap.exists || snap.data().status !== "Approved") throw fail(403, "Only an approved seller can manage products.");
+    return snap.data();
+  }
+  // What a seller or Admin sees: the saved details plus the live stock in the shop.
+  async function productView(id, p) {
+    const shop = await shopRef(id).get();
+    const live = shop.exists && shop.data().active !== false;
+    return { id, status: p.status === "Approved" && !shop.exists ? "Removed" : p.status, reason: p.reason || "", rev: p.rev, data: p.data, thumb: p.thumb, imageCount: p.imageCount,
+      live, stock: p.status === "Approved" && live ? Number(shop.data().stock) || 0 : p.data.stock, updatedAt: p.updatedAt };
+  }
+  function hideInShop(tx, id, shop) {
+    if (shop.exists && shop.data().active !== false) {
+      tx.update(shopRef(id), { active: false, stock: 0 });
+      return { hiddenStock: Number(shop.data().stock) || 0, hiddenBySystem: true };
+    }
+    return {};
+  }
+  // Suspended or re-checked sellers lose their listings; they come back when the seller is Approved again.
+  async function syncSellerProducts(uid, approved) {
+    const list = await db.collection("sellerProducts").where("sellerUid", "==", uid).get();
+    for (const doc of list.docs) {
+      await db.runTransaction(async tx => {
+        const p = (await tx.get(productRef(doc.id))).data(), shop = await tx.get(shopRef(doc.id));
+        if (!approved) { const u = hideInShop(tx, doc.id, shop); if (u.hiddenBySystem) tx.update(productRef(doc.id), u); }
+        else if (p.status === "Approved" && p.hiddenBySystem && shop.exists) {
+          tx.update(shopRef(doc.id), { active: true, stock: p.hiddenStock || 0 });
+          tx.update(productRef(doc.id), { hiddenBySystem: false });
+        }
+      });
+    }
+  }
+
+  app.get("/api/seller/products", ...seller, route(async (req, res) => {
+    const s = await approvedSeller(req.user.uid);
+    const list = await db.collection("sellerProducts").where("sellerUid", "==", req.user.uid).get();
+    const products = await Promise.all(list.docs.map(d => productView(d.id, d.data())));
+    res.json({ products: products.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), categories: await categories(),
+      defaults: { sellerName: s.data?.storeName || s.data?.fullName || "", phone: s.data?.contactPhone || s.data?.mobile || "" } });
+  }));
+
+  app.get("/api/seller/products/:id/images", ...seller, route(async (req, res) => {
+    const id = validId(req.params.id), p = await productRef(id).get();
+    if (!p.exists || p.data().sellerUid !== req.user.uid) throw fail(404, "Product not found.");
+    res.json({ images: (await imagesRef(id).get()).data()?.images || [] });
+  }));
+
+  app.post("/api/seller/products", ...seller, route(async (req, res) => {
+    const s = await approvedSeller(req.user.uid), b = req.body || {};
+    const data = { name: clean(b.name, 120), sku: clean(b.sku, 40).toUpperCase(), cat: clean(b.cat, 60), desc: clean(b.desc, 1500),
+      sellerName: clean(b.sellerName, 80), phone: clean(b.phone, 10), price: Number(b.price), mrp: Number(b.mrp || b.price), stock: Number(b.stock), deliveryCharge: Number(b.deliveryCharge || 0),
+      opts: clean(b.opts, 300).split(",").map(x => x.trim().slice(0, 30)).filter(Boolean).slice(0, 20) };
+    if (data.name.length < 3) throw fail(400, "Write the product name.");
+    if (!/^[A-Z0-9_-]{2,40}$/.test(data.sku)) throw fail(400, "SKU: 2 to 40 letters, numbers, - or _.");
+    if (!(await categories()).some(c => c[0] === data.cat)) throw fail(400, "Choose a category.");
+    if (data.desc.length < 10) throw fail(400, "Write a description (at least 10 characters).");
+    if (data.sellerName.length < 2) throw fail(400, "Write the seller or store name.");
+    if (!/^[6-9][0-9]{9}$/.test(data.phone)) throw fail(400, "Write a valid 10-digit mobile number.");
+    if (!(data.price >= 1 && data.price <= 1000000)) throw fail(400, "Enter a valid selling price.");
+    if (!(data.mrp >= data.price && data.mrp <= 1000000)) throw fail(400, "MRP cannot be lower than the selling price.");
+    if (!Number.isInteger(data.stock) || data.stock < 0 || data.stock > 100000) throw fail(400, "Enter a valid stock quantity.");
+    if (!(data.deliveryCharge >= 0 && data.deliveryCharge <= 10000)) throw fail(400, "Enter a valid delivery charge.");
+    const images = b.images === undefined ? null : b.images;
+    if (images !== null) {
+      if (!Array.isArray(images) || images.length < 1 || images.length > 4 || !images.every(x => isImage(x, 200000))) throw fail(400, "Add 1 to 4 product photos.");
+      if (!isImage(b.thumb, 60000)) throw fail(400, "Product thumbnail is missing.");
+    }
+    const editing = b.id ? validId(b.id) : "";
+    if (!editing && images === null) throw fail(400, "Add 1 to 4 product photos.");
+    const id = editing || "S" + Date.now().toString(36) + crypto.randomBytes(5).toString("hex");
+    const mine = (await db.collection("sellerProducts").where("sellerUid", "==", req.user.uid).get()).docs;
+    if (!editing && mine.length >= PRODUCT_MAX) throw fail(400, "Product limit reached.");
+    if (mine.some(d => d.id !== id && d.data().data.sku === data.sku)) throw fail(409, "You already use this SKU.");
+    await db.runTransaction(async tx => {
+      const old = await tx.get(productRef(id)), shop = await tx.get(shopRef(id));
+      if (editing && (!old.exists || old.data().sellerUid !== req.user.uid)) throw fail(404, "Product not found.");
+      const p = old.exists ? old.data() : {};
+      // Every change goes back to the Admin, so the old listing is hidden until it is approved.
+      hideInShop(tx, id, shop);
+      tx.set(productRef(id), { sellerUid: req.user.uid, sellerId: s.sellerId, status: "Pending", reason: "", rev: (p.rev || 0) + 1, data,
+        thumb: images ? b.thumb : p.thumb, imageCount: images ? images.length : p.imageCount, hiddenBySystem: false, createdAt: p.createdAt || now(), updatedAt: now() });
+      if (images) tx.set(imagesRef(id), { sellerUid: req.user.uid, images });
+    });
+    res.json({ ok: true, id });
+  }));
+
+  app.post("/api/seller/products/:id/stock", ...seller, route(async (req, res) => {
+    await approvedSeller(req.user.uid);
+    const id = validId(req.params.id), stock = Number(req.body?.stock);
+    if (req.body?.stock === "" || !Number.isInteger(stock) || stock < 0 || stock > 100000) throw fail(400, "Enter a valid stock quantity.");
+    await db.runTransaction(async tx => {
+      const p = await tx.get(productRef(id)), shop = await tx.get(shopRef(id));
+      if (!p.exists || p.data().sellerUid !== req.user.uid) throw fail(404, "Product not found.");
+      const live = p.data().status === "Approved";
+      if (live && (!shop.exists || shop.data().active === false)) throw fail(409, "This product was removed or hidden by Admin.");
+      if (live) tx.update(shopRef(id), { stock });
+      tx.update(productRef(id), { data: { ...p.data().data, stock }, updatedAt: now() });
+    });
+    res.json({ ok: true });
+  }));
+
+  app.get("/api/seller/product-review", ...boss, route(async (_req, res) => {
+    const [list, sellers] = await Promise.all([db.collection("sellerProducts").get(), db.collection("sellers").get()]);
+    const who = new Map(sellers.docs.map(d => [d.id, d.data()]));
+    const products = await Promise.all(list.docs.map(async d => {
+      const p = d.data(), s = who.get(p.sellerUid) || {};
+      return { ...(await productView(d.id, p)), seller: { sellerId: p.sellerId, email: s.email || "", status: s.status || "", scope: s.eligibility?.scope || "", state: s.eligibility?.state || "" } };
+    }));
+    res.json({ products: products.sort((a, b) => (a.status === "Pending" ? 0 : 1) - (b.status === "Pending" ? 0 : 1) || b.updatedAt.localeCompare(a.updatedAt)), categories: await categories() });
+  }));
+
+  app.get("/api/seller/product-review/:id/images", ...boss, route(async (req, res) => {
+    res.json({ images: (await imagesRef(validId(req.params.id)).get()).data()?.images || [] });
+  }));
+
+  app.post("/api/seller/product-review/:id", ...boss, route(async (req, res) => {
+    const id = validId(req.params.id), decision = clean(req.body?.decision, 10), reason = clean(req.body?.reason, 300);
+    if (!["approve", "reject", "hide"].includes(decision)) throw fail(400, "Invalid action.");
+    if (decision !== "approve" && reason.length < 3) throw fail(400, "Write a reason.");
+    const owner = await db.runTransaction(async tx => {
+      const snap = await tx.get(productRef(id));
+      if (!snap.exists) throw fail(404, "Product not found.");
+      const p = snap.data(), shop = await tx.get(shopRef(id)), sel = await tx.get(ref(p.sellerUid)), pics = await tx.get(imagesRef(id));
+      if (req.body?.rev !== p.rev) throw fail(409, "The seller changed this product. Open it again.");
+      if (decision === "hide" && p.status !== "Approved") throw fail(409, "Only an approved product can be hidden.");
+      if (decision !== "hide" && p.status !== "Pending") throw fail(409, "This product is not waiting for approval.");
+      if (decision !== "approve") {
+        hideInShop(tx, id, shop);
+        tx.update(productRef(id), { status: decision === "hide" ? "Hidden" : "Rejected", reason, hiddenBySystem: false, updatedAt: now() });
+        return p.sellerUid;
+      }
+      if (!sel.exists || sel.data().status !== "Approved") throw fail(409, "The seller is not approved.");
+      // Checkout cannot yet limit delivery by state, so the Admin must accept that responsibility.
+      if (sel.data().eligibility?.scope !== "All India" && req.body?.stateOk !== true) throw fail(400, "This seller may sell only in their own state. Confirm that you will handle that restriction.");
+      const d = p.data, images = pics.data()?.images || [];
+      const old = shop.exists ? shop.data() : {};
+      tx.set(shopRef(id), { id, name: d.name, cat: d.cat, price: d.price, mrp: d.mrp, stock: d.stock, pop: old.pop || 50, icon: "📦", hue: 220,
+        desc: d.desc + "\n\nSold by: " + d.sellerName + " (" + p.sellerId + ")", opts: d.opts, active: true, sample: false, imgCount: images.length, thumb: p.thumb,
+        sellerId: p.sellerId, createdAt: old.createdAt || now() });
+      tx.set(db.collection("productImages").doc(id), { images });
+      tx.update(productRef(id), { status: "Approved", reason: "", hiddenBySystem: false, updatedAt: now() });
+      return p.sellerUid;
+    });
+    await audit(req, owner, "Product " + decision, id + " " + reason);
+    res.json({ ok: true });
   }));
 };
