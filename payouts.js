@@ -1,4 +1,3 @@
-
 "use strict";
 
 // SUDIP INDUSTRY — Manual Seller Payouts
@@ -194,10 +193,14 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
     };
   }
 
+  // Build payout rows using shipment delivery status.
+  // The parent order status is not required to be Delivered.
   async function buildRows() {
     const rate = await commissionRate();
+
+    // Read orders without filtering on parent order status.
+    // Shiprocket shipment status is checked separately below.
     const ordersSnap = await db.collection("orders")
-      .where("status", "==", "Delivered")
       .limit(500)
       .get();
 
@@ -205,6 +208,7 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
 
     for (const orderDoc of ordersSnap.docs) {
       const order = orderDoc.data();
+
       if (
         ["Cashfree", "Online QR"].includes(String(order.payment || "")) &&
         order.paymentStatus !== "Verified"
@@ -215,6 +219,7 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
       for (const item of order.items || []) {
         const uid = await resolveSellerUid(item);
         if (!uid) continue;
+
         if (!groups.has(uid)) groups.set(uid, []);
         groups.get(uid).push(item);
       }
@@ -262,7 +267,9 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
 
     return {
       rate,
-      rows: rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+      rows: rows.sort((a, b) =>
+        String(b.createdAt).localeCompare(String(a.createdAt))
+      )
     };
   }
 
@@ -309,24 +316,30 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(orderId)) {
       throw fail(400, "Invalid order ID.");
     }
+
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sellerUid)) {
       throw fail(400, "Invalid seller ID.");
     }
+
     if (!/^[A-Za-z0-9-]{4,50}$/.test(utr)) {
       throw fail(400, "Enter a valid bank UTR or payment reference.");
     }
 
     const orderRef = db.collection("orders").doc(orderId);
     const orderSnap = await orderRef.get();
-    if (!orderSnap.exists) throw fail(404, "Order not found.");
+
+    if (!orderSnap.exists) {
+      throw fail(404, "Order not found.");
+    }
 
     const order = orderSnap.data();
-    if (order.status !== "Delivered") {
-      throw fail(409, "Order is not marked Delivered.");
-    }
+
+    // Parent order status is not required.
+    // All shipments for this seller must be Delivered.
     if (!await sellerShipmentsDelivered(order, sellerUid)) {
       throw fail(409, "All Shiprocket shipments for this seller must be Delivered first.");
     }
+
     if (
       ["Cashfree", "Online QR"].includes(String(order.payment || "")) &&
       order.paymentStatus !== "Verified"
