@@ -1,0 +1,226 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SUDIP INDUSTRY — Seller Payouts</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f3f6fb;color:#172033;font-family:Arial,sans-serif}
+header{background:#101d38;color:#fff;padding:18px 16px}
+header h2{margin:0;font-size:20px}
+header p{margin:6px 0 0;color:#cbd5e1;font-size:13px}
+main{max-width:1000px;margin:20px auto;padding:0 14px}
+.box{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}
+.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.stat{font-size:13px;color:#64748b}
+.amount{font-size:23px;font-weight:bold;margin-top:7px}
+button{border:0;border-radius:8px;background:#1d4ed8;color:#fff;padding:11px 15px;font-weight:bold;cursor:pointer}
+button:disabled{opacity:.5;cursor:not-allowed}
+input{width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px;margin:8px 0}
+.small{font-size:13px;color:#64748b;line-height:1.6}
+.green{color:#15803d;font-weight:bold}
+.orange{color:#c2410c;font-weight:bold}
+.hidden{display:none}
+#message{margin:12px 0;font-size:14px}
+</style>
+</head>
+<body>
+<header>
+  <h2>SUDIP INDUSTRY</h2>
+  <p>Admin · Manual Seller Payout Management</p>
+</header>
+
+<main>
+  <div class="box" id="loginBox">
+    <h3>Admin Sign In</h3>
+    <p class="small">Sign in using the Google account connected to your Admin access.</p>
+    <button id="loginBtn">Sign in with Google</button>
+  </div>
+
+  <div id="dashboard" class="hidden">
+    <div class="row">
+      <div class="box" style="flex:1;min-width:220px">
+        <div class="stat">Pending Seller Payout</div>
+        <div class="amount" id="pendingTotal">₹0</div>
+      </div>
+      <div class="box" style="flex:1;min-width:220px">
+        <div class="stat">Already Marked Paid</div>
+        <div class="amount" id="paidTotal">₹0</div>
+      </div>
+    </div>
+
+    <div class="box">
+      <div class="row">
+        <div>
+          <h3 style="margin:0">Seller Payout Records</h3>
+          <p class="small">Only delivered orders are included. Commission: 5% of product subtotal.</p>
+        </div>
+        <button id="refreshBtn">Refresh</button>
+      </div>
+      <div id="message"></div>
+      <div id="records">Loading…</div>
+    </div>
+    <button id="logoutBtn" style="background:#475569">Sign out</button>
+  </div>
+</main>
+
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import {
+  getAuth,onAuthStateChanged,GoogleAuthProvider,
+  signInWithPopup,signOut
+} from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+
+const firebaseConfig = {
+  apiKey:"AIzaSyC63VbzFeqTPgyMDweU5qsOxhLRN5xop6w",
+  authDomain:"sudip-industry.firebaseapp.com",
+  projectId:"sudip-industry",
+  storageBucket:"sudip-industry.firebasestorage.app",
+  messagingSenderId:"377224435101",
+  appId:"1:377224435101:web:c5e152120dec1664070b74"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const $ = id => document.getElementById(id);
+const inr = n => "₹" + Number(n || 0).toLocaleString("en-IN",{maximumFractionDigits:2});
+const esc = s => String(s ?? "").replace(/[&<>"']/g,c=>({
+  "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+}[c]));
+
+async function api(path,method="GET",body) {
+  const user = auth.currentUser;
+  if (!user) throw new Error("Please sign in again.");
+
+  const token = await user.getIdToken();
+  const response = await fetch("/api/admin/payouts" + path,{
+    method,
+    headers:{
+      Authorization:"Bearer " + token,
+      "Content-Type":"application/json"
+    },
+    body:body === undefined ? undefined : JSON.stringify(body)
+  });
+
+  const data = await response.json().catch(()=>({}));
+  if (!response.ok) throw new Error(data.error || "Request failed.");
+  return data;
+}
+
+function showMessage(message,error=false) {
+  $("message").textContent = message;
+  $("message").style.color = error ? "#b91c1c" : "#15803d";
+}
+
+function render(rows) {
+  if (!rows.length) {
+    $("records").innerHTML = "<p class='small'>No delivered seller orders found.</p>";
+    return;
+  }
+
+  $("records").innerHTML = rows.map(r => `
+    <div class="box">
+      <div class="row">
+        <div>
+          <b>${esc(r.sellerName)}</b>
+          <div class="small">${esc(r.sellerId)} · ${esc(r.email)}</div>
+          <div class="small">Order: ${esc(r.orderId)}</div>
+        </div>
+        <div>${r.status === "Paid"
+          ? "<span class='green'>PAID</span>"
+          : "<span class='orange'>PENDING</span>"}</div>
+      </div>
+
+      <hr style="border:0;border-top:1px solid #e2e8f0;margin:13px 0">
+
+      <div class="small">Product subtotal: <b>${inr(r.productSubtotal)}</b></div>
+      <div class="small">SUDIP INDUSTRY commission (5%): <b>${inr(r.commission)}</b></div>
+      <div class="amount">${inr(r.payoutAmount)}</div>
+      <div class="small">Seller payable amount</div>
+
+      <div class="small" style="margin-top:12px">
+        Account holder: <b>${esc(r.accountHolder || "Not available")}</b><br>
+        Bank: ${esc(r.bankName || "Not available")}<br>
+        Account: ${esc(r.accountNumber || (r.accountLast4 ? "Ending " + r.accountLast4 : "Not available"))}<br>
+        IFSC: ${esc(r.ifsc || "Not available")}<br>
+        Branch: ${esc(r.branch || "Not available")}
+      </div>
+
+      ${r.status === "Paid" ? `
+        <p class="green">UTR: ${esc(r.utr)}<br>Paid at: ${esc(r.paidAt)}</p>
+      ` : `
+        ${r.bankReady ? `
+          <label class="small" for="utr_${esc(r.id)}">Bank UTR / Payment Reference</label>
+          <input id="utr_${esc(r.id)}" maxlength="50" placeholder="Enter bank transfer UTR">
+          <button data-order="${esc(r.orderId)}" data-seller="${esc(r.sellerUid)}" class="paidBtn">Mark as Paid</button>
+        ` : `
+          <p class="orange">Seller bank details incomplete. Payout is blocked.</p>
+        `}
+      `}
+    </div>
+  `).join("");
+
+  document.querySelectorAll(".paidBtn").forEach(btn => {
+    btn.addEventListener("click",async()=>{
+      const orderId = btn.dataset.order;
+      const sellerUid = btn.dataset.seller;
+      const row = rows.find(x=>x.orderId===orderId && x.sellerUid===sellerUid);
+      const utr = $("utr_"+row.id)?.value.trim();
+
+      if (!utr) return showMessage("Enter the bank UTR first.",true);
+
+      if (!confirm(
+        "Have you already transferred " + inr(row.payoutAmount) +
+        " to this seller's bank account?"
+      )) return;
+
+      btn.disabled = true;
+      try {
+        await api("/mark-paid","POST",{orderId,sellerUid,utr});
+        showMessage("Payout marked as Paid.");
+        await load();
+      } catch(e) {
+        showMessage(e.message,true);
+        btn.disabled = false;
+      }
+    });
+  });
+}
+
+async function load() {
+  $("records").textContent = "Loading payout records…";
+  try {
+    const data = await api("");
+    $("pendingTotal").textContent = inr(data.pendingTotal);
+    $("paidTotal").textContent = inr(data.paidTotal);
+    render(data.rows || []);
+    showMessage("Payout records updated.");
+  } catch(e) {
+    $("records").textContent = e.message;
+    showMessage(e.message,true);
+  }
+}
+
+$("loginBtn").onclick = async()=>{
+  try {
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({prompt:"select_account"});
+    await signInWithPopup(auth,provider);
+  } catch(e) {
+    showMessage(e.message,true);
+  }
+};
+
+$("refreshBtn").onclick = load;
+$("logoutBtn").onclick = ()=>signOut(auth);
+
+onAuthStateChanged(auth,user=>{
+  $("loginBox").classList.toggle("hidden",!!user);
+  $("dashboard").classList.toggle("hidden",!user);
+  if (user) load();
+});
+</script>
+</body>
+</html>
