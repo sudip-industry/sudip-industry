@@ -155,8 +155,7 @@ app.post("/api/admins", requireUser, requireAdmin, requirePrimaryAdmin, async (r
 });
 
 // ===============================
-// ADMIN BY EMAIL (any active Admin can invite or revoke; the Primary Admin is protected)
-// adminInvites and accountCreationHistory are written only by this server.
+// ADMIN BY EMAIL
 // ===============================
 async function requirePrimaryAdmin(req, res, next) {
   if (String(req.user?.email || "").toLowerCase() !== ADMIN_EMAIL) {
@@ -220,10 +219,8 @@ app.post("/api/admin-invites/revoke", requireUser, requireAdmin, async (req, res
     const invite = inviteRef ? await inviteRef.get() : null;
     if (invite?.exists && invite.data().linkedUid) uids.add(invite.data().linkedUid);
     if (email) (await db.collection("admins").where("email", "==", email).get()).docs.forEach(d => uids.add(d.id));
-    // Never touch the Primary Admin, whatever was sent.
     for (const id of [...uids]) {
       let owner = "";
-      // If the account cannot be checked, stop instead of guessing (this protects the Primary Admin).
       try { owner = String((await admin.auth().getUser(id)).email || "").toLowerCase(); }
       catch (e) { if (e.code !== "auth/user-not-found") throw e; }
       const stored = String((await db.collection("admins").doc(id).get()).data()?.email || "").toLowerCase();
@@ -246,7 +243,6 @@ app.post("/api/admin-invites/revoke", requireUser, requireAdmin, async (req, res
   }
 });
 
-// Called after sign-in: links the UID of a verified, invited email and grants Admin access.
 app.post("/api/admin-invites/claim", requireUser, async (req, res) => {
   try {
     const email = String(req.user.email || "").toLowerCase();
@@ -272,7 +268,7 @@ app.post("/api/admin-invites/claim", requireUser, async (req, res) => {
 });
 
 // ===============================
-// ACCOUNT CREATION HISTORY (one record per account, document id = UID)
+// ACCOUNT CREATION HISTORY
 // ===============================
 const isoTime = value => { const d = new Date(value || ""); return Number.isNaN(d.getTime()) ? "" : d.toISOString(); };
 
@@ -285,7 +281,6 @@ app.post("/api/account-history/record", requireUser, async (req, res) => {
     await db.runTransaction(async tx => {
       const old = await tx.get(ref);
       if (!old.exists) {
-        // The date comes from Firebase Authentication, not from the browser.
         tx.set(ref, { uid: req.user.uid, name, phone, email: String(account.email || "").toLowerCase(), createdAt: isoTime(account.metadata?.creationTime) });
         return;
       }
@@ -310,7 +305,6 @@ app.get("/api/admin/account-history", requireUser, requireAdmin, async (_req, re
       const x = d.data(), k = known.get(d.id) || {};
       known.set(d.id, { name: k.name || x.name || x.fullName || "", phone: k.phone || x.phone || "" });
     }));
-    // Add existing accounts from Firebase Authentication and fill blanks from saved registrations.
     const writes = [];
     let pageToken;
     do {
@@ -383,7 +377,6 @@ app.get("/api/admin/customer-registrations", requireUser, requireAdmin, async (_
 
 // ===============================
 // MEESHO PRODUCT IMPORT PREVIEW
-// Best-effort public metadata only. No login, scraping bypass or protection evasion.
 // ===============================
 function decodeHtml(value) {
   return String(value || "")
@@ -529,7 +522,6 @@ app.post("/api/products/import-preview", requireUser, requireAdmin, async (req, 
 
 // ===============================
 // APPROVED MEESHO PRODUCT UPLOAD
-// Saves the product only after the Admin explicitly approves it in the frontend.
 // ===============================
 app.post("/api/products/import-upload", requireUser, requireAdmin, async (req, res) => {
   try {
@@ -630,8 +622,6 @@ function makeOrderId() { return "SI" + crypto.randomBytes(16).toString("hex").to
 
 // ===============================
 // MEMBER MANAGEMENT SECURITY
-// Aadhaar/PAN are encrypted and stored only in memberPrivate.
-// Set MEMBER_ENCRYPTION_KEY to exactly 64 hexadecimal characters (32 bytes).
 // ===============================
 function memberEncryptionKey() {
   const raw = String(process.env.MEMBER_ENCRYPTION_KEY || "").trim();
@@ -665,7 +655,7 @@ function memberPublicData(x) {
 
 const staffCollection = role => role === "Manager" ? "managers" : role === CARE_ROLE ? "careExecutives" : "employeesByEmail";
 
-// Admin creates a member. Sensitive values never enter the public member document.
+// Admin creates a member.
 app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
   try {
     const b = req.body || {};
@@ -711,7 +701,7 @@ app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
   }
 });
 
-// Admin list: only masked Aadhaar/PAN are returned.
+// Admin list.
 app.get("/api/members", requireUser, requireAdmin, async (_req, res) => {
   try {
     const [snap, counterSnap] = await Promise.all([
@@ -745,7 +735,6 @@ app.get("/api/members", requireUser, requireAdmin, async (_req, res) => {
   }
 });
 
-// Admin approves and assigns the SIIN manually. Registry + member update are atomic.
 app.post("/api/members/:id/approve", requireUser, requireAdmin, async (req, res) => {
   try {
     const id = cleanText(req.params.id, 80);
@@ -1393,11 +1382,17 @@ app.post("/api/payments/verify", requireUser, async (req, res) => {
 });
 
 // ===============================
-// SELLER PORTAL (seller.js + seller.html)
-// A problem here must never stop the shop server.
+// SELLER PORTAL
 // ===============================
 try {
-  require("./seller")(app, { express, db, crypto, requireUser, requireAdmin });
+  require("./seller")(app, {
+    express,
+    db,
+    crypto,
+    requireUser,
+    requireAdmin
+  });
+  console.log("Seller portal loaded.");
 } catch (e) {
   console.error("Seller portal not started:", e.message);
 }
@@ -1406,12 +1401,47 @@ try {
 // SHIPROCKET MULTI-SELLER INTEGRATION
 // ===============================
 try {
-  require("./shiprocket")(app, { db, requireUser, requireAdmin });
+  require("./shiprocket")(app, {
+    db,
+    requireUser,
+    requireAdmin
+  });
   console.log("Shiprocket integration loaded.");
 } catch (e) {
   console.error("Shiprocket integration not started:", e.message);
 }
 
+// ===============================
+// MANUAL SELLER PAYOUT INTEGRATION
+// ===============================
+try {
+  require("./payouts")(app, {
+    db,
+    crypto,
+    requireUser,
+    requireAdmin
+  });
+  console.log("Seller payout integration loaded.");
+} catch (e) {
+  console.error("Seller payout integration not started:", e.message);
+}
+
+// ===============================
+// ADMIN PAYOUT PAGE
+// ===============================
+app.get("/payouts", (req, res) => {
+  const file = path.join(__dirname, "payouts.html");
+
+  if (!fs.existsSync(file)) {
+    return res.status(404).send("payouts.html not found.");
+  }
+
+  res.sendFile(file);
+});
+
+// ===============================
+// START SERVER
+// ===============================
 app.listen(PORT, "0.0.0.0", () => {
   console.log("SUDIP INDUSTRY server listening on port", PORT);
   console.log("Website URL:", SITE_URL);
