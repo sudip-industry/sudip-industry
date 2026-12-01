@@ -13,17 +13,21 @@ header h2{margin:0;font-size:20px}
 header p{margin:6px 0 0;color:#cbd5e1;font-size:13px}
 main{max-width:1000px;margin:20px auto;padding:0 14px}
 .box{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:16px;margin-bottom:14px}
-.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.row{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
 .stat{font-size:13px;color:#64748b}
 .amount{font-size:23px;font-weight:bold;margin-top:7px}
 button{border:0;border-radius:8px;background:#1d4ed8;color:#fff;padding:11px 15px;font-weight:bold;cursor:pointer}
 button:disabled{opacity:.5;cursor:not-allowed}
 input{width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px;margin:8px 0}
+label{font-size:13px;font-weight:bold}
 .small{font-size:13px;color:#64748b;line-height:1.6}
 .green{color:#15803d;font-weight:bold}
 .orange{color:#c2410c;font-weight:bold}
 .hidden{display:none}
 #message{margin:12px 0;font-size:14px}
+.settings{display:flex;gap:10px;align-items:end;flex-wrap:wrap}
+.settings>div{flex:1;min-width:150px}
+.settings input{margin-bottom:0}
 </style>
 </head>
 <body>
@@ -52,10 +56,22 @@ input{width:100%;padding:11px;border:1px solid #cbd5e1;border-radius:7px;margin:
     </div>
 
     <div class="box">
+      <h3 style="margin-top:0">Commission Settings</h3>
+      <p class="small">Commission is calculated on product subtotal only. Delivery charge is excluded.</p>
+      <div class="settings">
+        <div>
+          <label for="commissionRate">Seller commission (%)</label>
+          <input id="commissionRate" type="number" min="0" max="50" step="0.01" value="5">
+        </div>
+        <button id="saveCommissionBtn">Save Commission</button>
+      </div>
+    </div>
+
+    <div class="box">
       <div class="row">
         <div>
           <h3 style="margin:0">Seller Payout Records</h3>
-          <p class="small">Only delivered orders are included. Commission: 5% of product subtotal.</p>
+          <p class="small">Only orders with all Shiprocket shipments delivered are eligible.</p>
         </div>
         <button id="refreshBtn">Refresh</button>
       </div>
@@ -90,7 +106,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,c=>({
   "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
 }[c]));
 
-async function api(path,method="GET",body) {
+async function api(path="",method="GET",body) {
   const user = auth.currentUser;
   if (!user) throw new Error("Please sign in again.");
 
@@ -116,7 +132,7 @@ function showMessage(message,error=false) {
 
 function render(rows) {
   if (!rows.length) {
-    $("records").innerHTML = "<p class='small'>No delivered seller orders found.</p>";
+    $("records").innerHTML = "<p class='small'>No eligible delivered seller orders found yet.</p>";
     return;
   }
 
@@ -136,15 +152,15 @@ function render(rows) {
       <hr style="border:0;border-top:1px solid #e2e8f0;margin:13px 0">
 
       <div class="small">Product subtotal: <b>${inr(r.productSubtotal)}</b></div>
-      <div class="small">SUDIP INDUSTRY commission (5%): <b>${inr(r.commission)}</b></div>
+      <div class="small">SUDIP INDUSTRY commission (${Number(r.commissionRate)}%): <b>${inr(r.commission)}</b></div>
       <div class="amount">${inr(r.payoutAmount)}</div>
-      <div class="small">Seller payable amount</div>
+      <div class="small">Seller payable amount · Delivery excluded</div>
 
       <div class="small" style="margin-top:12px">
         Account holder: <b>${esc(r.accountHolder || "Not available")}</b><br>
         Bank: ${esc(r.bankName || "Not available")}<br>
-        Account: ${esc(r.accountNumber || (r.accountLast4 ? "Ending " + r.accountLast4 : "Not available"))}<br>
-        IFSC: ${esc(r.ifsc || "Not available")}<br>
+        Account: <b>${esc(r.accountNumber || (r.accountLast4 ? "Ending " + r.accountLast4 : "Not available"))}</b><br>
+        IFSC: <b>${esc(r.ifsc || "Not available")}</b><br>
         Branch: ${esc(r.branch || "Not available")}
       </div>
 
@@ -152,11 +168,11 @@ function render(rows) {
         <p class="green">UTR: ${esc(r.utr)}<br>Paid at: ${esc(r.paidAt)}</p>
       ` : `
         ${r.bankReady ? `
-          <label class="small" for="utr_${esc(r.id)}">Bank UTR / Payment Reference</label>
+          <label for="utr_${esc(r.id)}">Bank UTR / Payment Reference</label>
           <input id="utr_${esc(r.id)}" maxlength="50" placeholder="Enter bank transfer UTR">
           <button data-order="${esc(r.orderId)}" data-seller="${esc(r.sellerUid)}" class="paidBtn">Mark as Paid</button>
         ` : `
-          <p class="orange">Seller bank details incomplete. Payout is blocked.</p>
+          <p class="orange">Seller bank details are incomplete or invalid. Payout is blocked.</p>
         `}
       `}
     </div>
@@ -167,6 +183,7 @@ function render(rows) {
       const orderId = btn.dataset.order;
       const sellerUid = btn.dataset.seller;
       const row = rows.find(x=>x.orderId===orderId && x.sellerUid===sellerUid);
+      if (!row) return showMessage("Payout record not found.",true);
       const utr = $("utr_"+row.id)?.value.trim();
 
       if (!utr) return showMessage("Enter the bank UTR first.",true);
@@ -195,6 +212,7 @@ async function load() {
     const data = await api("");
     $("pendingTotal").textContent = inr(data.pendingTotal);
     $("paidTotal").textContent = inr(data.paidTotal);
+    $("commissionRate").value = Number(data.commissionRate ?? 5);
     render(data.rows || []);
     showMessage("Payout records updated.");
   } catch(e) {
@@ -202,6 +220,23 @@ async function load() {
     showMessage(e.message,true);
   }
 }
+
+$("saveCommissionBtn").onclick = async()=>{
+  const rate = Number($("commissionRate").value);
+  if (!Number.isFinite(rate) || rate < 0 || rate > 50) {
+    return showMessage("Commission must be between 0 and 50%.",true);
+  }
+  $("saveCommissionBtn").disabled = true;
+  try {
+    await api("/settings","POST",{commissionRate:rate});
+    showMessage("Commission setting saved.");
+    await load();
+  } catch(e) {
+    showMessage(e.message,true);
+  } finally {
+    $("saveCommissionBtn").disabled = false;
+  }
+};
 
 $("loginBtn").onclick = async()=>{
   try {
