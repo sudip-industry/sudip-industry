@@ -84,6 +84,58 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
   const audit = (req, sellerUid, action, detail = "") =>
     db.collection("sellerAudit").doc(Date.now() + "_" + crypto.randomBytes(6).toString("hex")).set({ sellerUid, action, detail: String(detail).slice(0, 500), by: req.user.uid, byEmail: String(req.user.email || ""), at: now() });
 
+  // Initialize the Admin Firebase account as the first seller (run once after deployment).
+  app.post("/api/seller/admin/initialize-own", ...boss, route(async (req, res) => {
+    const uid = req.user.uid, firstSellerId = "SUDIP-SELLER-000001";
+    const result = await db.runTransaction(async tx => {
+      const ownRef = ref(uid), counterRef = db.collection("sellerCounters").doc("main");
+      const ownSnap = await tx.get(ownRef), counterSnap = await tx.get(counterRef);
+      const firstIdSnap = await tx.get(db.collection("sellers").where("sellerId", "==", firstSellerId));
+      const collision = firstIdSnap.docs.find(d => d.id !== uid);
+      if (collision) throw fail(409, "Seller ID SUDIP-SELLER-000001 is already assigned to another account.");
+      const old = ownSnap.exists ? ownSnap.data() : blank(req);
+      if (old.sellerId && old.sellerId !== firstSellerId) throw fail(409, "This Admin account already has a different Seller ID.");
+      const next = { ...old, email: String(req.user.email || old.email || "").toLowerCase(), status: "Approved", sellerId: firstSellerId,
+        data: { ...(old.data || {}) }, updatedAt: now(), history: addHistory(old, "Admin account initialized as first seller") };
+      tx.set(ownRef, next);
+      tx.set(counterRef, { last: Math.max(1, Number(counterSnap.exists ? counterSnap.data().last : 0) || 0) }, { merge: true });
+      return next;
+    });
+    await audit(req, uid, "Initialized Admin as first seller", result.sellerId);
+    res.json({ ok: true, application: publicView(result), nextSellerId: "SUDIP-SELLER-000002" });
+  }));
+
+  // Save the Admin seller's real Shiprocket pickup address.
+  app.post("/api/seller/admin/own-pickup", ...boss, route(async (req, res) => {
+    const fields = {
+      pickupAddress: clean(req.body?.pickupAddress, 300),
+      pickupState: clean(req.body?.pickupState, 60),
+      pickupDistrict: clean(req.body?.pickupDistrict, 60),
+      pickupCity: clean(req.body?.pickupCity, 60),
+      pickupPin: clean(req.body?.pickupPin, 6),
+      contactPerson: clean(req.body?.contactPerson, 80),
+      contactPhone: clean(req.body?.contactPhone, 10),
+      businessEmail: clean(req.body?.businessEmail, 120).toLowerCase()
+    };
+    if (!fields.pickupAddress || !fields.pickupState || !fields.pickupDistrict || !fields.pickupCity ||
+        !/^[1-9][0-9]{5}$/.test(fields.pickupPin) || !fields.contactPerson ||
+        !/^[6-9][0-9]{9}$/.test(fields.contactPhone)) {
+      throw fail(400, "Enter a complete pickup address, valid 6-digit PIN and valid Indian mobile number.");
+    }
+    const uid = req.user.uid;
+    const result = await db.runTransaction(async tx => {
+      const ownRef = ref(uid), snap = await tx.get(ownRef);
+      const s = snap.exists ? snap.data() : blank(req);
+      if (s.sellerId !== "SUDIP-SELLER-000001") throw fail(409, "Initialize the Admin account as the first seller first.");
+      const next = { ...s, status: "Approved", data: { ...(s.data || {}), ...fields }, updatedAt: now(),
+        history: addHistory(s, "Admin Shiprocket pickup address updated") };
+      tx.set(ownRef, next);
+      return next;
+    });
+    await audit(req, uid, "Updated Admin seller pickup address", fields.pickupPin);
+    res.json({ ok: true, application: publicView(result) });
+  }));
+
   function problems(s) {
     const d = s.data || {}, out = [], add = (step, field, text) => out.push({ step, field, text });
     for (const [step, list] of Object.entries(REQUIRED)) for (const f of list) if (!d[f]) add(Number(step), f, "required");
@@ -141,7 +193,7 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
       let sellerId = s.sellerId || "";
       if (!sellerId) {
         const counter = db.collection("sellerCounters").doc("main"), c = await tx.get(counter);
-        const n = (c.exists ? c.data().last : 0) + 1;
+        const n = Math.max(1, Number(c.exists ? c.data().last : 0) || 0) + 1;
         tx.set(counter, { last: n });
         sellerId = "SUDIP-SELLER-" + String(n).padStart(6, "0");
       }
@@ -371,7 +423,7 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
         u.eligibility = { type: skip ? "Added by Admin without documents" : registered ? "GST Registered" : "Eligible Non-GST", scope, state: s.data.state || "", note, verifiedAt: now() };
         if (!s.sellerId) {
           const counter = db.collection("sellerCounters").doc("main"), c = await tx.get(counter);
-          const n = (c.exists ? c.data().last : 0) + 1;
+          const n = Math.max(1, Number(c.exists ? c.data().last : 0) || 0) + 1;
           tx.set(counter, { last: n });
           u.sellerId = "SUDIP-SELLER-" + String(n).padStart(6, "0");
         }
