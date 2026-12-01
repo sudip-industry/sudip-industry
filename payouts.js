@@ -1,37 +1,31 @@
 
 "use strict";
 
-// SUDIP INDUSTRY — Manual Seller Payout
-// 5% commission on delivered product subtotal.
-// Seller payout = product subtotal - 5% commission.
-// Delivery charges are excluded.
+// SUDIP INDUSTRY — Manual Seller Payouts
+// Commission is configurable in Firestore settings/payouts.
+// Payout eligibility requires every shipment belonging to that seller
+// to have a Shiprocket Delivered status.
 
 module.exports = function registerPayouts(app, { db, crypto, requireUser, requireAdmin }) {
-  const COMMISSION_RATE = 5;
-
-  const fail = (status, message) =>
-    Object.assign(new Error(message), { status });
+  const fail = (status, message) => Object.assign(new Error(message), { status });
+  const clean = (v, max = 100) => typeof v === "string" ? v.trim().slice(0, max) : "";
+  const money = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+  const now = () => new Date().toISOString();
+  const settingsRef = db.collection("settings").doc("payouts");
 
   const route = fn => async (req, res) => {
     try {
       await fn(req, res);
     } catch (e) {
-      console.error("Seller payout error:", e.message);
+      if (!e.status) console.error("Seller payout error:", e.message);
       res.status(e.status || 500).json({
         error: e.status ? e.message : "Payout request failed."
       });
     }
   };
 
-  const clean = (v, max = 100) =>
-    typeof v === "string" ? v.trim().slice(0, max) : "";
-
-  const money = n => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
-
   const payoutId = (orderId, sellerUid) =>
-    crypto.createHash("sha256")
-      .update(orderId + ":" + sellerUid)
-      .digest("hex");
+    crypto.createHash("sha256").update(orderId + ":" + sellerUid).digest("hex");
 
   function decryptAccount(value) {
     if (!value || !value.iv || !value.tag || !value.data) return "";
@@ -41,10 +35,9 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
       throw new Error("MEMBER_ENCRYPTION_KEY is not configured.");
     }
 
-    const key = Buffer.from(raw, "hex");
     const decipher = crypto.createDecipheriv(
       "aes-256-gcm",
-      key,
+      Buffer.from(raw, "hex"),
       Buffer.from(value.iv, "base64")
     );
 
@@ -56,37 +49,122 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
     ]).toString("utf8");
   }
 
-  async function sellerForItem(item) {
-    if (item.sellerUid) return item.sellerUid;
+  async function commissionRate() {
+    const snap = await settingsRef.get();
+    const rate = Number(snap.exists ? snap.data().commissionRate : 5);
 
-    const id = clean(item.id, 128);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 50) {
+      throw fail(500, "Payout commission setting is invalid.");
+    }
+
+    return rate;
+  }
+
+  async function resolveSellerUid(item) {
+    if (item && /^[A-Za-z0-9_-]{1,128}$/.test(String(item.sellerUid || ""))) {
+      return item.sellerUid;
+    }
+
+    const id = clean(item && item.id, 128);
     if (!id) return "";
 
-    const snap = await db.collection("sellerProducts").doc(id).get();
+    const sellerProduct = await db.collection("sellerProducts").doc(id).get();
+    if (sellerProduct.exists) {
+      const uid = clean(sellerProduct.data().sellerUid, 128);
+      if (uid) return uid;
+    }
 
-    if (snap.exists) {
-      return clean(snap.data().sellerUid, 128);
+    const product = await db.collection("products").doc(id).get();
+    if (product.exists) {
+      const p = product.data();
+      const uid = clean(p.sellerUid, 128);
+      if (uid) return uid;
+
+      const sellerId = clean(p.sellerId, 60);
+      if (sellerId) {
+        const matches = await db.collection("sellers")
+          .where("sellerId", "==", sellerId)
+          .limit(2)
+          .get();
+
+        if (matches.size === 1) return matches.docs[0].id;
+      }
     }
 
     return "";
   }
 
-  async function calculateSellerAmount(order, sellerUid) {
-    if (order.status !== "Delivered") {
-      throw fail(409, "Only delivered orders qualify for seller payout.");
+  function isDelivered(status) {
+    const value = String(status || "").trim().toLowerCase();
+    return value === "delivered" || value === "shipment delivered";
+  }
+
+  async function sellerShipmentsDelivered(order, sellerUid) {
+    const shipments = Array.isArray(order.shipments) ? order.shipments : [];
+    const own = shipments.filter(s => String(s.sellerUid || "") === sellerUid);
+
+    if (!own.length) return false;
+
+    return own.every(s =>
+      isDelivered(s.trackingStatus) ||
+      isDelivered(s.status) ||
+      isDelivered(s.current_status)
+    );
+  }
+
+  async function sellerBankDetails(uid) {
+    const snap = await db.collection("sellers").doc(uid).get();
+
+    if (!snap.exists) {
+      return { sellerName: "Seller profile not found", bankReady: false };
     }
 
+    const s = snap.data();
+    const d = s.data || {};
+    let accountNumber = "";
+
+    try {
+      accountNumber = s.account ? decryptAccount(s.account) : "";
+    } catch (e) {
+      console.error("Seller bank account decryption failed:", e.message);
+    }
+
+    const bankReady = !!(
+      accountNumber &&
+      d.accountHolder &&
+      d.bankName &&
+      d.ifsc &&
+      /^[0-9]{9,18}$/.test(accountNumber) &&
+      /^[A-Z]{4}0[A-Z0-9]{6}$/.test(String(d.ifsc).toUpperCase())
+    );
+
+    return {
+      sellerName: clean(d.storeName || d.fullName || d.businessName || s.email, 100),
+      sellerId: clean(s.sellerId, 60),
+      email: clean(s.email, 160),
+      accountHolder: clean(d.accountHolder, 100),
+      bankName: clean(d.bankName, 100),
+      accountNumber,
+      accountLast4: clean(s.accountLast4, 4),
+      ifsc: clean(d.ifsc, 11).toUpperCase(),
+      branch: clean(d.branch, 100),
+      bankReady
+    };
+  }
+
+  async function calculateSellerAmount(order, sellerUid, rate) {
     if (!Array.isArray(order.items) || !order.items.length) {
       throw fail(400, "Order items are missing.");
     }
 
     let subtotal = 0;
+    let found = false;
 
     for (const item of order.items) {
-      const uid = await sellerForItem(item);
-
+      const uid = await resolveSellerUid(item);
       if (uid !== sellerUid) continue;
 
+      found = true;
       const price = Number(item.price);
       const qty = Number(item.qty);
 
@@ -104,54 +182,20 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
 
     subtotal = money(subtotal);
 
-    if (subtotal <= 0) {
-      throw fail(404, "No eligible products found for this seller.");
+    if (!found || subtotal <= 0) {
+      throw fail(404, "No valid products found for this seller.");
     }
 
-    const commission = money(subtotal * COMMISSION_RATE / 100);
-    const payout = money(subtotal - commission);
-
-    return { subtotal, commission, payout };
-  }
-
-  async function sellerBankDetails(uid) {
-    const snap = await db.collection("sellers").doc(uid).get();
-
-    if (!snap.exists) {
-      return { sellerName: "Seller profile not found", bankReady: false };
-    }
-
-    const s = snap.data();
-    const d = s.data || {};
-
-    let accountNumber = "";
-
-    try {
-      accountNumber = decryptAccount(s.account);
-    } catch (e) {
-      console.error("Seller bank account decryption failed:", e.message);
-    }
-
+    const commission = money(subtotal * rate / 100);
     return {
-      sellerName: clean(d.storeName || d.fullName || d.businessName || s.email, 100),
-      sellerId: clean(s.sellerId, 50),
-      email: clean(s.email, 160),
-      accountHolder: clean(d.accountHolder, 100),
-      bankName: clean(d.bankName, 100),
-      accountNumber,
-      accountLast4: clean(s.accountLast4, 4),
-      ifsc: clean(d.ifsc, 11),
-      branch: clean(d.branch, 100),
-      bankReady: !!(
-        accountNumber &&
-        d.accountHolder &&
-        d.bankName &&
-        d.ifsc
-      )
+      subtotal,
+      commission,
+      payout: money(subtotal - commission)
     };
   }
 
   async function buildRows() {
+    const rate = await commissionRate();
     const ordersSnap = await db.collection("orders")
       .where("status", "==", "Delivered")
       .limit(500)
@@ -161,18 +205,24 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
 
     for (const orderDoc of ordersSnap.docs) {
       const order = orderDoc.data();
+      if (
+        ["Cashfree", "Online QR"].includes(String(order.payment || "")) &&
+        order.paymentStatus !== "Verified"
+      ) continue;
+
       const groups = new Map();
 
       for (const item of order.items || []) {
-        const uid = await sellerForItem(item);
+        const uid = await resolveSellerUid(item);
         if (!uid) continue;
-
         if (!groups.has(uid)) groups.set(uid, []);
         groups.get(uid).push(item);
       }
 
       for (const [sellerUid] of groups) {
-        const amounts = await calculateSellerAmount(order, sellerUid);
+        if (!await sellerShipmentsDelivered(order, sellerUid)) continue;
+
+        const amounts = await calculateSellerAmount(order, sellerUid, rate);
         const id = payoutId(orderDoc.id, sellerUid);
 
         const [payoutSnap, bank] = await Promise.all([
@@ -197,74 +247,104 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
           ifsc: bank.ifsc,
           branch: bank.branch,
           productSubtotal: amounts.subtotal,
-          commissionRate: COMMISSION_RATE,
+          commissionRate: rate,
           commission: amounts.commission,
           payoutAmount: amounts.payout,
-          status: saved.status || "Pending",
-          utr: saved.utr || "",
-          paidAt: saved.paidAt || "",
-          createdAt: order.createdAt || ""
+          status: saved.status === "Paid" ? "Paid" : "Pending",
+          utr: clean(saved.utr, 50),
+          paidAt: clean(saved.paidAt, 50),
+          createdAt: order.createdAt && order.createdAt.toDate
+            ? order.createdAt.toDate().toISOString()
+            : clean(order.createdAt, 50)
         });
       }
     }
 
-    return rows.sort((a, b) =>
-      String(b.createdAt).localeCompare(String(a.createdAt))
-    );
+    return {
+      rate,
+      rows: rows.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    };
   }
 
-  // Admin: list delivered-order seller payouts.
+  // Read commission setting and payout records.
   app.get("/api/admin/payouts", requireUser, requireAdmin, route(async (_req, res) => {
-    const rows = await buildRows();
+    const data = await buildRows();
 
     res.setHeader("Cache-Control", "no-store");
-
     res.json({
-      commissionRate: COMMISSION_RATE,
-      rows,
-      pendingTotal: money(rows
+      commissionRate: data.rate,
+      rows: data.rows,
+      pendingTotal: money(data.rows
         .filter(x => x.status !== "Paid")
         .reduce((sum, x) => sum + x.payoutAmount, 0)),
-      paidTotal: money(rows
+      paidTotal: money(data.rows
         .filter(x => x.status === "Paid")
         .reduce((sum, x) => sum + x.payoutAmount, 0))
     });
   }));
 
-  // Admin: mark a manually transferred bank payment as Paid.
+  // Update commission percentage (Admin only).
+  app.post("/api/admin/payouts/settings", requireUser, requireAdmin, route(async (req, res) => {
+    const rate = Number(req.body && req.body.commissionRate);
+
+    if (!Number.isFinite(rate) || rate < 0 || rate > 50) {
+      throw fail(400, "Commission must be between 0 and 50 percent.");
+    }
+
+    await settingsRef.set({
+      commissionRate: money(rate),
+      updatedAt: now(),
+      updatedBy: req.user.uid
+    }, { merge: true });
+
+    res.json({ ok: true, commissionRate: money(rate) });
+  }));
+
+  // Record a manual bank transfer after the Admin has actually sent it.
   app.post("/api/admin/payouts/mark-paid", requireUser, requireAdmin, route(async (req, res) => {
-    const orderId = clean(req.body?.orderId, 60);
-    const sellerUid = clean(req.body?.sellerUid, 128);
-    const utr = clean(req.body?.utr, 50);
+    const orderId = clean(req.body && req.body.orderId, 60);
+    const sellerUid = clean(req.body && req.body.sellerUid, 128);
+    const utr = clean(req.body && req.body.utr, 50);
 
     if (!/^[A-Za-z0-9_-]{1,60}$/.test(orderId)) {
       throw fail(400, "Invalid order ID.");
     }
-
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(sellerUid)) {
       throw fail(400, "Invalid seller ID.");
     }
-
     if (!/^[A-Za-z0-9-]{4,50}$/.test(utr)) {
       throw fail(400, "Enter a valid bank UTR or payment reference.");
     }
 
     const orderRef = db.collection("orders").doc(orderId);
     const orderSnap = await orderRef.get();
-
     if (!orderSnap.exists) throw fail(404, "Order not found.");
 
     const order = orderSnap.data();
-    const amounts = await calculateSellerAmount(order, sellerUid);
+    if (order.status !== "Delivered") {
+      throw fail(409, "Order is not marked Delivered.");
+    }
+    if (!await sellerShipmentsDelivered(order, sellerUid)) {
+      throw fail(409, "All Shiprocket shipments for this seller must be Delivered first.");
+    }
+    if (
+      ["Cashfree", "Online QR"].includes(String(order.payment || "")) &&
+      order.paymentStatus !== "Verified"
+    ) {
+      throw fail(409, "Order payment is not verified.");
+    }
+
+    const rate = await commissionRate();
+    const amounts = await calculateSellerAmount(order, sellerUid, rate);
     const bank = await sellerBankDetails(sellerUid);
 
     if (!bank.bankReady) {
-      throw fail(409, "Seller bank details are incomplete. Ask the seller to update them.");
+      throw fail(409, "Seller bank details are incomplete or invalid.");
     }
 
     const id = payoutId(orderId, sellerUid);
     const ref = db.collection("sellerPayouts").doc(id);
-    const now = new Date().toISOString();
+    const timestamp = now();
 
     await db.runTransaction(async tx => {
       const old = await tx.get(ref);
@@ -277,15 +357,15 @@ module.exports = function registerPayouts(app, { db, crypto, requireUser, requir
         orderId,
         sellerUid,
         productSubtotal: amounts.subtotal,
-        commissionRate: COMMISSION_RATE,
+        commissionRate: rate,
         commission: amounts.commission,
         payoutAmount: amounts.payout,
         status: "Paid",
         utr,
-        paidAt: now,
+        paidAt: timestamp,
         paidByUid: req.user.uid,
         paidByEmail: clean(req.user.email, 160),
-        updatedAt: now
+        updatedAt: timestamp
       }, { merge: true });
     });
 
