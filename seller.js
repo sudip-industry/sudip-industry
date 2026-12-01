@@ -237,6 +237,41 @@ module.exports = function registerSellerPortal(app, { express, db, crypto, requi
     res.json({ ok: true });
   }));
 
+  // Approved sellers can maintain their own Shiprocket pickup address.
+  app.post("/api/seller/pickup-address", ...seller, route(async (req, res) => {
+    const fields = {
+      pickupAddress: clean(req.body?.pickupAddress, 300),
+      pickupState: clean(req.body?.pickupState, 60),
+      pickupDistrict: clean(req.body?.pickupDistrict, 60),
+      pickupCity: clean(req.body?.pickupCity, 60),
+      pickupPin: clean(req.body?.pickupPin, 6),
+      contactPerson: clean(req.body?.contactPerson, 80),
+      contactPhone: clean(req.body?.contactPhone, 10)
+    };
+    if (!fields.pickupAddress || !fields.pickupState || !fields.pickupDistrict || !fields.pickupCity ||
+        !/^[1-9][0-9]{5}$/.test(fields.pickupPin) || !fields.contactPerson ||
+        !/^[6-9][0-9]{9}$/.test(fields.contactPhone)) {
+      throw fail(400, "Enter a complete pickup address, valid 6-digit PIN and valid Indian mobile number.");
+    }
+    const uid = req.user.uid;
+    const result = await db.runTransaction(async tx => {
+      const ownRef = ref(uid), snap = await tx.get(ownRef);
+      if (!snap.exists) throw fail(404, "Seller profile not found.");
+      const s = snap.data();
+      if (s.status !== "Approved") throw fail(403, "Only approved sellers can update pickup address.");
+      const next = {
+        ...s,
+        data: { ...(s.data || {}), ...fields },
+        updatedAt: now(),
+        history: addHistory(s, "Seller Shiprocket pickup address updated")
+      };
+      tx.set(ownRef, next);
+      return next;
+    });
+    await audit(req, uid, "Updated seller pickup address", fields.pickupPin);
+    res.json({ ok: true, application: publicView(result) });
+  }));
+
   app.post("/api/seller/save", ...seller, route(async (req, res) => {
     const input = req.body?.fields || {};
     const out = await db.runTransaction(async tx => {
