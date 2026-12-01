@@ -111,12 +111,38 @@ $('#app').innerHTML=`<div class="box"><h1>${esc(d.storeName||T('আমার আ
 <p class="mut">${ap?T('আপনার আবেদন অনুমোদিত।','Your application is approved.'):A.status==='Suspended'?T('আপনার account স্থগিত।','Your account is suspended.'):T('Admin যাচাই করছেন। অনুমোদনের আগে বিক্রি করা যাবে না।','Admin is verifying. You cannot sell before approval.')}</p>${e&&ap?`<p>${esc(e.type)} · ${T('বিক্রির এলাকা','Sales area')}: <b>${esc(e.scope)}</b>${e.scope!=='All India'&&e.state?' ('+esc(e.state)+')':''}</p>`:''}</div>
 ${A.status==='Suspended'?`<div class="box"><h2>${T('আপিল','Appeal')}</h2>${A.appeal?`<p>${esc(A.appeal.text)}</p><p class="mut">${T('পাঠানো হয়েছে','Sent')}</p>`:`<textarea id="at" rows="4" maxlength="800"></textarea><div class="row"><button id="as">${T('আপিল পাঠান','Send appeal')}</button></div>`}</div>`:''}
 <div class="box"><h2>${T('Profile ও ব্যবসা','Profile and business')}</h2><table>${row(T('নাম','Name'),d.fullName)}${row('Email',A.email)}${row(T('মোবাইল','Mobile'),d.mobile)}${row(T('ব্যবসা','Business'),d.businessName)}${row(T('ঠিকানা','Address'),[d.businessAddress,d.city,d.state,d.pinCode].filter(Boolean).join(', '))}${row('GSTIN',d.gstin&&d.hasGstin==='Yes'?d.gstin:'—')}${row('PAN',A.panMasked)}${row(T('ব্যাংক অ্যাকাউন্ট','Bank account'),A.accountMasked)}${row('Delivery charge',d.deliveryCharge!==undefined&&d.deliveryCharge!==''?'₹'+d.deliveryCharge:'')}</table></div>
+${ap?`<div class="box"><h2>${T('Shiprocket Pickup Address','Shiprocket Pickup Address')}</h2><p class="mut">${T('আপনার parcel pickup করার ঠিকানা এখানে দিন। এটি আপনার seller account-এ সংরক্ষিত হবে।','Enter the address where Shiprocket will pick up your parcels. This is saved to your seller account.')}</p>
+<label for="pk_address">${T('সম্পূর্ণ Pickup Address','Full pickup address')}</label><textarea id="pk_address" rows="3" maxlength="300">${esc(d.pickupAddress||'')}</textarea>
+<label for="pk_state">${T('রাজ্য','State')}</label><input id="pk_state" maxlength="60" value="${esc(d.pickupState||'')}">
+<label for="pk_district">${T('জেলা','District')}</label><input id="pk_district" maxlength="60" value="${esc(d.pickupDistrict||'')}">
+<label for="pk_city">${T('শহর / গ্রাম','City / Town / Village')}</label><input id="pk_city" maxlength="60" value="${esc(d.pickupCity||'')}">
+<label for="pk_pin">PIN Code</label><input id="pk_pin" inputmode="numeric" maxlength="6" value="${esc(d.pickupPin||'')}">
+<label for="pk_contact">${T('যোগাযোগের ব্যক্তির নাম','Contact person name')}</label><input id="pk_contact" maxlength="80" value="${esc(d.contactPerson||'')}">
+<label for="pk_phone">${T('যোগাযোগের মোবাইল নম্বর','Contact mobile number')}</label><input id="pk_phone" inputmode="numeric" maxlength="10" value="${esc(d.contactPhone||'')}">
+<div class="row"><button id="save_pickup">${T('Pickup Address Save করুন','Save pickup address')}</button></div>
+</div>`:''}
 <div class="box"><h2>${T('কাগজপত্র','Documents')}</h2>${Object.keys(A.docs).map(k=>`<div>${esc(T(...DOCS[k]))} ${st(A.docs[k].status)}</div>`).join('')||'—'}</div>
 ${ap?`<div class="box"><h2>${T('আমার Product','My products')}</h2><button id="mp">${T('Product যোগ ও দেখুন','Add and manage products')}</button></div>`:''}<div class="box"><h2>${T('Order ও Payment','Orders and payments')}</h2><p class="mut">${T('এই অংশ এখনো তৈরি হয়নি (পরের ধাপ)।','This section is not built yet (next phase).')}</p></div>
 <div class="box"><h2>${T('কার্যকলাপ','Activity')}</h2>${[...A.history].reverse().map(h=>`<div class="mut">${esc(new Date(h.at).toLocaleString('en-IN'))} — ${esc(h.text)}</div>`).join('')}<p class="mut">${T('সাহায্য','Support')}: sudippramanick66@gmail.com</p></div>`;
 if($('#mp'))$('#mp').onclick=()=>{location.hash='products'};
-if($('#as'))$('#as').onclick=async()=>{try{A=(await api('/api/seller/appeal','POST',{text:$('#at').value})).application;render()}catch(x){toast(x.message)}}}
-
+if($('#as'))$('#as').onclick=async()=>{try{A=(await api('/api/seller/appeal','POST',{text:$('#at').value})).application;render()}catch(x){toast(x.message)}};
+if($('#save_pickup'))$('#save_pickup').onclick=async()=>{
+const body={
+pickupAddress:$('#pk_address').value.trim(),
+pickupState:$('#pk_state').value.trim(),
+pickupDistrict:$('#pk_district').value.trim(),
+pickupCity:$('#pk_city').value.trim(),
+pickupPin:$('#pk_pin').value.trim(),
+contactPerson:$('#pk_contact').value.trim(),
+contactPhone:$('#pk_phone').value.trim()
+};
+if(!body.pickupAddress||!body.pickupState||!body.pickupDistrict||!body.pickupCity||!/^[1-9][0-9]{5}$/.test(body.pickupPin)||!body.contactPerson||!/^[6-9][0-9]{9}$/.test(body.contactPhone)){
+return toast(T('সব তথ্য পূরণ করুন। সঠিক ৬ সংখ্যার PIN ও ১০ সংখ্যার ভারতীয় মোবাইল দিন।','Complete all fields. Enter a valid 6-digit PIN and 10-digit Indian mobile number.'));
+}
+const b=$('#save_pickup');b.disabled=true;
+try{const r=await api('/api/seller/pickup-address','POST',body);A=r.application;render();toast(T('Pickup Address সংরক্ষিত হয়েছে ✓','Pickup address saved ✓'))}
+catch(x){toast(x.message);b.disabled=false}
+}}
 async function loadMe(){const r=await api('/api/seller/me');A=r.application;I=r.invite}
 function bindVerify(){if($('#vr'))$('#vr').onclick=()=>sendEmailVerification(user).then(()=>toast(T('Email পাঠানো হয়েছে','Email sent'))).catch(e=>toast(e.code||e.message));
 if($('#vc'))$('#vc').onclick=async()=>{try{await user.reload();await user.getIdToken(true);user=auth.currentUser;await loadMe();render();toast(user.emailVerified?'✓':T('এখনো যাচাই হয়নি','Not verified yet'))}catch(e){toast(e.message)}}}
