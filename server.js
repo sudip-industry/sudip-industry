@@ -697,8 +697,7 @@ app.post("/api/members", requireUser, requireAdmin, async (req, res) => {
     const publicData = {
       fullName, role, dob, email, mobile, address, photo,
       status: "Pending", siin: "", rejectionReason: "",
-      createdBy: req.user.uid,
-      createdAt: admin.firestore.FieldValue.serverTimestamp()
+      createdBy: req.user.uid, createdAt: admin.firestore.FieldValue.serverTimestamp()
     };
     const batch = db.batch();
     batch.create(db.collection("members").doc(id), publicData);
@@ -1300,7 +1299,10 @@ app.post("/api/payments/create-order", requireUser, async (req, res) => {
         return res.status(400).json({ error: "A product is unavailable or has insufficient stock." });
       }
 
+      const sellerProductSnap = await db.collection("sellerProducts").doc(productId).get();
+      const sellerUid = cleanText(product.sellerUid || (sellerProductSnap.exists ? sellerProductSnap.data().sellerUid : ""), 128);
       const line = { id: productId, name: cleanText(product.name, 120), price, qty };
+      if (sellerUid) line.sellerUid = sellerUid;
       if (item.size !== undefined && item.size !== null && item.size !== "") {
         const size = cleanText(item.size, 30);
         if (!size) return res.status(400).json({ error: "Invalid product size." });
@@ -1398,6 +1400,16 @@ try {
   require("./seller")(app, { express, db, crypto, requireUser, requireAdmin });
 } catch (e) {
   console.error("Seller portal not started:", e.message);
+}
+
+// ===============================
+// SHIPROCKET MULTI-SELLER INTEGRATION
+// ===============================
+try {
+  require("./shiprocket")(app, { db, requireUser, requireAdmin });
+  console.log("Shiprocket integration loaded.");
+} catch (e) {
+  console.error("Shiprocket integration not started:", e.message);
 }
 
 app.listen(PORT, "0.0.0.0", () => {
